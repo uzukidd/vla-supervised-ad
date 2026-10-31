@@ -4,6 +4,8 @@ import json
 import tempfile
 import unittest
 
+from unittest.mock import patch
+from types import SimpleNamespace
 import numpy as np
 from PIL import Image
 
@@ -66,6 +68,24 @@ class FlatGroundTaskTests(unittest.TestCase):
             for version in ('v1.0','trainval','../v1.0-mini',''):
                 with self.subTest(version=version),self.assertRaisesRegex(ValueError,'Unsupported nuScenes version'):
                     CameraFrames(root,version=version)
+
+    def test_camera_view_reuses_existing_metadata_without_disk_loading(self):
+        table_names=('scene','sample','sample_data','sensor','calibrated_sensor','ego_pose')
+        tables={name:{} for name in table_names}
+        camera={'token':'front'};lidar={'token':'lidar'}
+        original=SimpleNamespace(root=Path('/existing'),version='v1.0-trainval',
+                                 _tables=tables,_keyframes={'sample':{'CAM_FRONT':camera,'LIDAR_TOP':lidar}})
+        with patch('tasks.flat_ground.python.project_semantics.json.loads',side_effect=AssertionError('metadata reread')):
+            view=CameraFrames.from_dataset(original)
+        for name in table_names:self.assertIs(view.tables[name],tables[name])
+        self.assertIs(view.channels['sample']['CAM_FRONT'],camera)
+        self.assertNotIn('LIDAR_TOP',view.channels['sample'])
+        self.assertIn('LIDAR_TOP',original._keyframes['sample'])
+        self.assertEqual(view.version,'v1.0-trainval')
+        self.assertEqual(view.root,Path('/existing'))
+        second=CameraFrames.from_dataset(view)
+        self.assertIs(second.channels,view.channels)
+        self.assertIs(second.tables['sample_data'],view.tables['sample_data'])
 
     def test_six_camera_projection_saves_numeric_evidence_and_reusable_masks(self):
         with tempfile.TemporaryDirectory() as directory:

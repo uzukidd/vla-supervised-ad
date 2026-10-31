@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Per-scene offline timeline: polygon ground surfaces and colored original points."""
+"""Per-scene offline timeline: optional ground surfaces and colored original points."""
 from __future__ import annotations
 
 import argparse
@@ -24,7 +24,8 @@ from tasks.nuscenes_sam3.python.instance_filter import add_filter_args,config_fr
 from tasks.nuscenes_sam3.python.filter_support import clean_saved_support,save_cleaning
 from tasks.nuscenes_sam3.python.instance_merge import merge_instance_support
 from tasks.nuscenes_sam3.python.instance_boxes import save_instance_boxes
-from tasks.nuscenes_sam3.python.occupancy_grid import save_occupancy_grid,flatten_surface_occupancy,save_flat_occupancy
+from tasks.nuscenes_sam3.python.occupancy_grid import build_occupancy_grid,save_occupancy_grid,flatten_surface_occupancy,save_flat_occupancy
+from tasks.nuscenes_sam3.python.temporal_semantics import add_temporal_args,temporal_config_from_args,validate_temporal
 
 COLORS = [(170,177,188),(210,70,180),(210,155,20),(35,110,225),(200,55,45),(40,160,85),(125,65,210)]
 LABELS = ['未分配 / unassigned','人行道 / sidewalk','道路 / road','行人 / pedestrian','车辆 / vehicle','两轮车 / bike','骑乘者 / rider']
@@ -66,6 +67,49 @@ def runs_to_triangles(runs: np.ndarray, resolution: float, roi_size: float, sour
         transformed=transform_points(transformed,global_to_scene)
     quads=transformed.reshape(-1,4,3)
     return quads[:,[0,1,2,0,2,3],:].reshape(-1,3).astype('<f4')
+
+
+def elevation_cells_to_triangles(labels, heights_global, class_id, resolution, roi_size, global_from_bev, global_to_scene):
+    """Mesh each labeled cell at its individual measured or inferred world height."""
+    labels=np.asarray(labels);heights=np.asarray(heights_global)
+    if labels.ndim!=2 or heights.shape!=labels.shape:raise ValueError('Aligned elevation labels and heights required')
+    if resolution<=0 or roi_size<=0 or not np.isfinite([resolution,roi_size]).all():raise ValueError('Invalid elevation grid size')
+    row,col=np.nonzero(labels==class_id)
+    if not len(row):return np.empty((0,3),np.float32)
+    cell_heights=heights[row,col]
+    if not np.isfinite(cell_heights).all():raise ValueError('Labeled elevation cells require finite global heights')
+    left=-roi_size/2+col*resolution;right=left+resolution
+    top=roi_size/2-row*resolution;bottom=top-resolution
+    corners=np.stack((np.column_stack((left,bottom)),np.column_stack((right,bottom)),
+                      np.column_stack((right,top)),np.column_stack((left,top))),axis=1)
+    local=np.concatenate((corners,np.zeros((*corners.shape[:2],1))),axis=2).reshape(-1,3)
+    world=transform_points(local,np.asarray(global_from_bev))
+    world[:,2]=np.repeat(cell_heights,4)
+    quads=transform_points(world,np.asarray(global_to_scene)).reshape(-1,4,3)
+    return quads[:,[0,1,2,0,2,3]].reshape(-1,3).astype('<f4')
+
+
+def sparse_elevation_cells_to_triangles(indices, labels, heights_global, class_id, resolution, origin, scene_to_global):
+    """Mesh absolute scene-lattice cells at world Z. / 按场景绝对格网和全局高程生成网格。"""
+    indices=np.asarray(indices,dtype=np.int64).reshape(-1,2)
+    labels=np.asarray(labels);heights=np.asarray(heights_global)
+    if labels.shape!=(len(indices),) or heights.shape!=labels.shape:
+        raise ValueError('Aligned sparse elevation indices, labels and heights required')
+    selected=labels==class_id
+    keys=indices[selected];cell_heights=heights[selected]
+    if not len(keys):return np.empty((0,3),np.float32)
+    if not np.isfinite(cell_heights).all():raise ValueError('Labeled elevation cells require finite global heights')
+    low=np.asarray(origin,dtype=np.float64)+keys*resolution
+    high=low+resolution
+    corners=np.stack((low,np.column_stack((high[:,0],low[:,1])),high,
+                      np.column_stack((low[:,0],high[:,1]))),axis=1)
+    transform=np.asarray(scene_to_global,dtype=np.float64)
+    xy=corners.reshape(-1,2)
+    scene_z=(np.repeat(cell_heights,4)-transform[2,3]-xy@transform[2,:2])/transform[2,2]
+    world=transform_points(np.column_stack((xy,scene_z)),transform)
+    world[:,2]=np.repeat(cell_heights,4)
+    quads=transform_points(world,np.linalg.inv(transform)).reshape(-1,4,3)
+    return quads[:,[0,1,2,0,2,3]].reshape(-1,3).astype('<f4')
 
 
 def packed(array: np.ndarray, dtype: str) -> str:
@@ -222,8 +266,20 @@ def lidar_records(dataset: CameraFrames):
     return records
 
 
-def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=None,max_frames=0,plane_z=0.,max_distance=80.,max_edge=None,map_resolution=.2,plane_classes=None,point_filter=None,bev_resolution=None,bev_roi_size=None,compute_grid_projection=False,grid_projection_samples=3,grid_projection_max_distance=80.,version='v1.0-mini',occupancy_resolution=.5) -> dict:
+def _validate_elevation_options(compute_elevation_fill, elevation_fill_radius, elevation_fill_max_distance):
+    if not isinstance(compute_elevation_fill,(bool,np.bool_)):raise ValueError('compute-elevation-fill must be boolean')
+    if isinstance(elevation_fill_radius,(bool,np.bool_)) or not isinstance(elevation_fill_radius,(int,np.integer)) or not 1<=elevation_fill_radius<=64:
+        raise ValueError('elevation-fill-radius must be an integer in 1..64')
+    if (isinstance(elevation_fill_max_distance,(bool,np.bool_))
+            or not isinstance(elevation_fill_max_distance,(int,float,np.integer,np.floating))
+            or not np.isfinite(elevation_fill_max_distance) or elevation_fill_max_distance<=0):
+        raise ValueError('elevation-fill-max-distance must be finite and positive')
+
+
+def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=None,max_frames=0,plane_z=0.,max_distance=80.,max_edge=None,map_resolution=.2,plane_classes=None,point_filter=None,bev_resolution=None,bev_roi_size=None,compute_grid_projection=False,grid_projection_samples=3,grid_projection_max_distance=80.,version='v1.0-mini',occupancy_resolution=.5,temporal_relabel=None,compute_elevation_fill=False,elevation_fill_radius=2,elevation_fill_max_distance=80.,compute_polygon=False) -> dict:
+    if not isinstance(compute_polygon,(bool,np.bool_)):raise ValueError('compute-polygon must be boolean')
     filter_config=validate_filter(point_filter)
+    temporal_config=validate_temporal(temporal_relabel)
     if isinstance(occupancy_resolution,(bool,np.bool_)) or not np.isfinite(occupancy_resolution) or occupancy_resolution<=0:
         raise ValueError('occupancy-resolution must be finite and positive')
     if not isinstance(compute_grid_projection,(bool,np.bool_)):raise ValueError('compute-grid-projection must be boolean')
@@ -231,6 +287,7 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
         raise ValueError('grid-projection-samples must be an integer in 1..8')
     if not np.isfinite(grid_projection_max_distance) or grid_projection_max_distance<=0:
         raise ValueError('grid-projection-max-distance must be finite and positive')
+    _validate_elevation_options(compute_elevation_fill,elevation_fill_radius,elevation_fill_max_distance)
     input_dir=Path(input_dir).resolve();output=Path(output_dir).resolve()
     if output.exists() and (not output.is_dir() or any(output.iterdir())):raise FileExistsError(output)
     # Retain the legacy positional plane_z/max_distance arguments; polygon exports ignore them.
@@ -243,6 +300,7 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
         raise ValueError('map-resolution must be finite positive')
     dataset=CameraFrames(dataset_dir,version=version)
     sources=source_frames(input_dir,dataset,scenes)
+    temporal_sources=sources if temporal_config['enabled'] else None
     if max_frames:sources=sources[:max_frames]
     names,default_planes=saved_schema(sources[0]["path"],allow_legacy=True)
     display_names=saved_display_names(sources[0]["path"])
@@ -253,16 +311,24 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
         if other!=names:raise ValueError("Selected saved frames have different taxonomies; export them separately")
         if saved_colors(item["path"])!=colors:raise ValueError("Selected saved frames have different saved colors; export them separately")
     lidars=lidar_records(dataset)
+    temporal=None
+    if temporal_config['enabled']:
+        from tasks.nuscenes_sam3.python.temporal_saved import SavedTemporalRelabeler
+        temporal=SavedTemporalRelabeler(dataset,lidars,temporal_sources,names,temporal_config,input_dir)
     groups={}
     for row in sources:groups.setdefault(row['scene']['name'],[]).append(row)
     template=(ROOT/'tasks/nuscenes_sam3/web/scene_viewer.html').read_text(encoding='utf-8')
     if template.count('__SCENE_DATA__')!=1:raise ValueError('Scene template must contain one data placeholder')
     output.mkdir(parents=True,exist_ok=True)
     state={'status':'running','input_dir':str(input_dir),'dataset_dir':str(dataset_dir),'version':version,'processed_frames':0,'scenes':[],
-           'point_filter':filter_config,'bev_resolution':bev_resolution,'bev_roi_size':bev_roi_size,'occupancy_resolution':float(occupancy_resolution),'plane_class_ids':list(plane_ids),'plane_classes':[names[i] for i in plane_ids],'created_at':datetime.now(timezone.utc).isoformat()}
+           'compute_polygon':bool(compute_polygon),'point_filter':filter_config,'bev_resolution':bev_resolution,'bev_roi_size':bev_roi_size,'occupancy_resolution':float(occupancy_resolution),'plane_class_ids':list(plane_ids),'plane_classes':[names[i] for i in plane_ids],'created_at':datetime.now(timezone.utc).isoformat()}
     if compute_grid_projection:
         state.update(compute_grid_projection=True,grid_projection_samples=int(grid_projection_samples),
                      grid_projection_max_distance=float(grid_projection_max_distance))
+    if compute_elevation_fill:
+        state.update(compute_elevation_fill=True,elevation_fill_radius=int(elevation_fill_radius),
+                     elevation_fill_max_distance=float(elevation_fill_max_distance))
+    if temporal_config['enabled']:state['temporal_relabel']=temporal_config
     save_json(output/'run_config.json',state)
     try:
         for scene_name,records in groups.items():
@@ -277,10 +343,23 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
                      'metadata':{'coordinate_frame':'First displayed frame CAM_FRONT ego XY and yaw, global z up; meters',
                        'scene_to_global':scene_to_global.tolist(),'available_frames':len(records),'dataset_scene_frames':len(all_scene_samples),
                        'point_filter':filter_config,'complete_scene':len(records)==len(all_scene_samples),'plane_class_ids':list(plane_ids),'plane_classes':[names[i] for i in plane_ids],
-                       'limitations':'Only exported frames are included. Polygon is locally interpolated from labeled LiDAR points. '
-                         'The surface is not GT. All-frame overlay retains moving-object trails; no object tracking/motion compensation. '
-                         'Point coordinates are rigidly pose-aligned without sampling or flattening. Each class plane uses median observed world height.'}}
-            payload['metadata']['surface_methods']=['polygon']+(['grid_projection'] if compute_grid_projection else [])
+                       'compute_polygon':bool(compute_polygon),
+                        'limitations':'Only exported frames are included. Enabled inferred surfaces are predictions from semantic evidence. '
+                         'The surfaces are not GT. All-frame overlay retains moving-object trails; no object tracking/motion compensation. '
+                         'Point coordinates are rigidly pose-aligned without sampling or flattening.'}}
+            payload['metadata']['surface_methods']=(['polygon'] if compute_polygon else [])+(['grid_projection'] if compute_grid_projection else [])+(['elevation_fill','elevation_fill_flat'] if compute_elevation_fill else [])
+            if compute_elevation_fill:
+                payload['metadata']['elevation_fill_note']=(
+                    'Separate inferred surface output: original occupancy_flat scene lattice cells and winning labels are preserved exactly; '
+                    'matching labeled LiDAR cell heights support local neighbor height estimates. '
+                    'Saved camera masks vote only at candidates with supported heights. Observed and inferred cells are saved separately. '
+                    'The scene lattice resolution and origin match occupancy_flat; its observed extent is retained and expanded by the fill radius. '
+                    '独立导出的推断路面：完整保留原 occupancy_flat 场景格网单元及获胜标签，匹配标签的激光单元高度支持局部邻域高度估计。'
+                    '保存的相机掩码仅对具有高度支持的候选单元投票；观测与推断来源分别保存。'
+                    '格网分辨率和原点与 occupancy_flat 一致，完整保留其观测范围并按填补半径向外扩展。')
+            if temporal_config['enabled']:
+                payload['metadata']['temporal_relabel']=temporal_config
+                payload['metadata']['temporal_relabel_note']='Only originally unassigned points sample adjacent camera semantic masks; point positions unchanged, dynamic motion not compensated; no fabricated instance IDs.'
             frame_manifest=[]
             for row in records:
                 frame=row['path'];sample=row['sample'];token=sample['token'];cameras=dataset.cameras(token)
@@ -301,20 +380,31 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
                 resolution=float(bev_resolution if bev_resolution is not None else plane_meta['resolution_m_per_pixel'])
                 edge=float(max_edge if max_edge is not None else plane_meta['max_triangle_edge_m'])
                 clean=clean_saved_support(frame,xyz,prediction,filter_config,surface_class_ids=plane_ids)
-                filtered_prediction=clean['prediction']
+                filtered_prediction=clean['prediction'].copy()
+                temporal_result=None
+                if temporal is not None:
+                    from tasks.nuscenes_sam3.python.temporal_saved import save_temporal_result
+                    temporal_result=temporal.fill(sample,xyz,prediction,lidar_to_global,scan['timestamp'])
+                    fill=temporal_result['filled_mask']
+                    if np.any(fill & (prediction!=0)):raise RuntimeError('Temporal relabel must never overwrite an assigned point')
+                    filtered_prediction[fill]=temporal_result['prediction'][fill]
+                    save_temporal_result(scene_dir/'temporal'/token,temporal_result,prediction,xyz,names)
+                    print(f"TEMPORAL {token}: filled={int(fill.sum())}, originally_unknown={int((prediction==0).sum())}",flush=True)
                 merged=merge_instance_support(clean['instances'],surface_class_ids=plane_ids)
                 save_json(scene_dir/f'{token}_instance_merge.json',merged)
                 boxes=save_instance_boxes(scene_dir/f'{token}_boxes.json',xyz_scene,merged['instances'],
                                            coordinate_frame=payload['metadata']['coordinate_frame'],surface_class_ids=plane_ids)
-                polygon=six_ground_plane(xyz,filtered_prediction,resolution,roi_size,edge,names,plane_ids)
+                polygon=six_ground_plane(xyz,filtered_prediction,resolution,roi_size,edge,names,plane_ids) if compute_polygon else None
                 save_cleaning(scene_dir/'cleaning'/token,xyz,prediction,clean,roi_size,resolution)
                 archive_arrays={'xyz_lidar':xyz,'xyz_scene':xyz_scene,'labels':prediction,
                                 'filtered_labels':filtered_prediction,'filter_keep_mask':clean['keep_mask'],'removed_point_indices':clean['removed_indices'],'point_indices':np.arange(len(xyz),dtype=np.int32),
                                 'lidar_to_global':lidar_to_global,'scene_to_global':scene_to_global,
-                                'polygon_labels':polygon['filled']}
-                surfaces={'polygon':{}};surface_stats={}
+                                **({'polygon_labels':polygon['filled']} if polygon is not None else {})}
+                if temporal_result is not None:
+                    archive_arrays.update({f'temporal_{key}':value for key,value in temporal_result.items() if isinstance(value,np.ndarray)})
+                surfaces={'polygon':{}} if polygon is not None else {};surface_stats={}
                 projection=None
-                grids=[('polygon',polygon['filled'])]
+                grids=[('polygon',polygon['filled'])] if polygon is not None else []
                 if compute_grid_projection:
                     from tasks.nuscenes_sam3.python.grid_projection import project_ground_cells
                     projection=project_ground_cells(cameras,masks,roi_size,resolution,plane_ids,len(names),
@@ -326,13 +416,57 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
                     surfaces['grid_projection']={}
                     grids.append(('grid_projection',projection['labels']))
                 world=transform_points(xyz,lidar_to_global)
+                elevation=None
+                if compute_elevation_fill:
+                    from tasks.nuscenes_sam3.python.elevation_fill import fill_bev_from_neighbor_heights
+                    perframe_occupancy=build_occupancy_grid([(xyz_scene,filtered_prediction)],
+                        resolution=occupancy_resolution,semantic=True)
+                    perframe_flat=flatten_surface_occupancy(perframe_occupancy,plane_ids,
+                        plane_z_scene=float(global_to_scene[2,3]))
+                    aligned_flat={'resolution':perframe_flat['resolution'],'origin':perframe_flat['origin'],
+                                  'record':perframe_flat['frames'][0]}
+                    elevation=fill_bev_from_neighbor_heights(world,filtered_prediction,cameras,masks,roi_size,occupancy_resolution,plane_ids,len(names),
+                        radius_cells=elevation_fill_radius,max_distance=elevation_fill_max_distance,
+                        occupancy_flat=aligned_flat,scene_to_global=scene_to_global)
+                    archive_arrays.update({f'elevation_fill_{key}':value for key,value in elevation.items()
+                                           if isinstance(value,np.ndarray) and key!='global_from_bev'})
+                    archive_arrays['elevation_fill_resolution_m']=np.asarray(elevation['cell_resolution'],dtype=np.float64)
+                    archive_arrays['elevation_fill_lattice_origin_scene']=np.asarray(perframe_flat['origin'],dtype=np.float64)
+                    for key in ('grid_min_indices','grid_shape'):
+                        archive_arrays[f'elevation_fill_{key}']=np.asarray(elevation['metadata'][key],dtype=np.int64)
+                    elevation_report={**elevation['metadata'],
+                        'resolution_m':float(elevation['cell_resolution']),
+                        'grid_origin_scene':elevation['grid_origin_scene'].tolist(),
+                        'lattice_origin_scene':perframe_flat['origin'],
+                        'sparse_arrays':{key:f'elevation_fill_{key}' for key in
+                            ('sparse_indices','sparse_class_ids','sparse_heights_global','sparse_inferred_mask')},
+                        'observed_cells':int(np.count_nonzero(elevation['observed_mask'])),
+                        'inferred_cells':int(np.count_nonzero(elevation['inferred_mask'])),
+                        'candidate_cells':int(np.count_nonzero(elevation['candidate_mask'])),
+                        'provenance_arrays':{'observed':'elevation_fill_observed_mask','inferred':'elevation_fill_inferred_mask',
+                                             'observed_labels':'elevation_fill_observed_labels'},
+                        'mesh_height':'Individual heights_global; unknown cells remain NaN / 各单元独立全局高度；未知单元保留NaN'}
+                    archive_arrays['elevation_fill_to_global']=elevation['global_from_bev']
+                    archive_arrays['elevation_fill_flat_plane_z_scene']=np.asarray(global_to_scene[2,3],dtype=np.float64)
+                    elevation_flat_report={
+                        'source_method':'elevation_fill','labels_array':'elevation_fill_labels',
+                        'sparse_arrays':elevation_report['sparse_arrays'],
+                        'plane_z_global_m':0.,'plane_z_scene':float(global_to_scene[2,3]),
+                        'mesh_height':'Global Z=0; original elevation XY and labels unchanged / 全局Z=0；原高程XY与标签不变'}
+                    surfaces['elevation_fill']={}
+                    surfaces['elevation_fill_flat']={}
+                    grids.append(('elevation_fill',elevation['labels']))
                 for method,grid in grids:
                     for cid in plane_ids:
                         runs=grid_runs(grid,cid)
                         ground=filtered_prediction==cid
                         height=float(np.median(world[ground,2])) if ground.any() else 0.
                         sensor_height=float(np.median(xyz[ground,2])) if ground.any() else 0.
-                        if method=='grid_projection':
+                        if method=='elevation_fill':
+                            triangles=sparse_elevation_cells_to_triangles(elevation['sparse_indices'],
+                                elevation['sparse_class_ids'],elevation['sparse_heights_global'],cid,
+                                elevation['cell_resolution'],perframe_flat['origin'],scene_to_global)
+                        elif method=='grid_projection':
                             height=0.
                             triangles=runs_to_triangles(runs,resolution,roi_size,global_to_scene@projection['global_from_bev'],source_height=0.)
                         else:
@@ -340,8 +474,20 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
                         surfaces[method][str(cid)]={'xyz':packed(triangles,'<f4'),'count':len(triangles)}
                         archive_arrays[f'{method}_{cid}_runs']=runs
                         archive_arrays[f'{method}_{cid}_triangles_scene']=triangles
-                        surface_stats[f'{method}_{cid}']={'cells':int((grid==cid).sum()),'rectangles':len(runs),
-                                                        'triangles':len(triangles)//3,'plane_z_global_m':height}
+                        if method=='elevation_fill':
+                            flat_triangles=triangles.copy()
+                            flat_triangles[:,2]=global_to_scene[2,3]
+                            surfaces['elevation_fill_flat'][str(cid)]={'xyz':packed(flat_triangles,'<f4'),'count':len(flat_triangles)}
+                            archive_arrays[f'elevation_fill_flat_{cid}_triangles_scene']=flat_triangles
+                            selected=grid==cid
+                            surface_stats[f'{method}_{cid}']={
+                                'cells':int(selected.sum()),'quads':int(selected.sum()),'triangles':len(triangles)//3,
+                                'observed_cells':int(np.count_nonzero(selected&elevation['observed_mask'])),
+                                'inferred_cells':int(np.count_nonzero(selected&elevation['inferred_mask'])),
+                                'height_source':'Individual cell heights_global transformed to scene / 各单元全局高度转换至场景坐标'}
+                        else:
+                            surface_stats[f'{method}_{cid}']={'cells':int((grid==cid).sum()),'rectangles':len(runs),
+                                                            'triangles':len(triangles)//3,'plane_z_global_m':height}
                         if len(triangles):
                             payload['bounds']['min']=np.minimum(payload['bounds']['min'],triangles.min(0)).tolist()
                             payload['bounds']['max']=np.maximum(payload['bounds']['max'],triangles.max(0)).tolist()
@@ -357,10 +503,18 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
                        'points':{'xyz':packed(xyz_scene,'<f4'),'labels':packed(filtered_prediction,'u1'),'count':len(xyz)},
                        'bounding_boxes':[{key:value for key,value in box.items() if key!='point_indices'} for box in boxes['boxes']],
                         'surfaces':surfaces,'stats':{
-                           'polygon_cells':int(np.count_nonzero(polygon['filled'])),'points':len(xyz)}}
+                           **({'polygon_cells':int(np.count_nonzero(polygon['filled']))} if polygon is not None else {}),'points':len(xyz)}}
+                if temporal_result is not None:
+                    entry['stats']['temporal_relabel']=temporal_result['metadata']
+                    entry['stats']['temporal_filled_points']=int(temporal_result['filled_mask'].sum())
                 if projection is not None:
                     entry['stats']['grid_projection_cells']=int(np.count_nonzero(projection['labels']))
                     entry['stats']['grid_projection']=projection['metadata']
+                if elevation is not None:
+                    entry['stats']['elevation_fill_cells']=int(np.count_nonzero(elevation['labels']))
+                    entry['stats']['elevation_fill']=elevation_report
+                    entry['stats']['elevation_fill_flat_cells']=entry['stats']['elevation_fill_cells']
+                    entry['stats']['elevation_fill_flat']=elevation_flat_report
                 payload['frames'].append(entry)
                 np.savez_compressed(scene_dir/f'{token}.npz',**archive_arrays)
                 frame_manifest.append({'sample_token':token,'frame_name':name,'timestamp_us':int(sample['timestamp']),
@@ -371,13 +525,25 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
                     'point_filter':clean['metadata'],'point_class_counts':{names[cid]:int((prediction==cid).sum()) for cid in names},
                     'lidar_token':scan['token'],'lidar_timestamp':scan['timestamp'],'lidar_to_global':lidar_to_global.tolist(),
                     'roi_size_m':roi_size,'resolution_m':resolution,
-                    'polygon_max_edge_m':edge,'surface_stats':surface_stats})
+                    'surface_stats':surface_stats})
+                if polygon is not None:frame_manifest[-1]['polygon_max_edge_m']=edge
+                if temporal_result is not None:
+                    frame_manifest[-1]['temporal_relabel']=temporal_result['metadata']
+                    frame_manifest[-1]['temporal_relabel_file']=f'temporal/{token}/temporal_relabel.json'
+                    frame_manifest[-1]['temporal_point_class_counts']={names[cid]:int((filtered_prediction==cid).sum()) for cid in names}
                 if projection is not None:
                     frame_manifest[-1]['grid_projection_to_global']=np.asarray(projection['global_from_bev']).tolist()
                     frame_manifest[-1]['grid_projection']=projection['metadata']
                     surface_stats['grid_projection']=projection['metadata']
+                if elevation is not None:
+                    frame_manifest[-1]['elevation_fill_to_global']=np.asarray(elevation['global_from_bev']).tolist()
+                    frame_manifest[-1]['elevation_fill']=elevation_report
+                    frame_manifest[-1]['elevation_fill_flat']=elevation_flat_report
+                    surface_stats['elevation_fill']=elevation_report
+                    surface_stats['elevation_fill_flat']=elevation_flat_report
                 state['processed_frames']+=1
-                print(f"{scene_name} {len(payload['frames'])}/{len(records)}: original points={len(xyz)}, polygon cells={entry['stats']['polygon_cells']}",flush=True)
+                polygon_status=f", polygon cells={entry['stats']['polygon_cells']}" if polygon is not None else ''
+                print(f"{scene_name} {len(payload['frames'])}/{len(records)}: original points={len(xyz)}{polygon_status}",flush=True)
             def aligned_frame_clouds():
                 for row in records:
                     with np.load(scene_dir/f"{row['sample']['token']}.npz",allow_pickle=False) as archive:
@@ -428,6 +594,18 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
             manifest['occupancy_flat']={'npz':'occupancy_flat.npz','metadata_file':'occupancy_flat.json','metadata':flat['metadata'],
                                         'resolution':flat['resolution'],'plane_z_scene':flat['plane_z_scene']}
             payload['bev_map']=build_scene_maps(scene_dir,manifest,map_resolution,occupancy_flat=flat)
+            aligned_elevation=payload['bev_map'].get('aligned_elevation_fill')
+            if aligned_elevation is not None:
+                payload['fused_surfaces']['elevation_fill']={str(cid):{'xyz':packed(vertices,'<f4'),'count':len(vertices)}
+                    for cid in plane_ids for vertices in [sparse_elevation_cells_to_triangles(
+                        aligned_elevation['indices'],aligned_elevation['class_ids'],aligned_elevation['heights_global'],cid,
+                        aligned_elevation['resolution'],aligned_elevation['origin'],scene_to_global)]}
+                payload['fused_surfaces']['elevation_fill_flat']=flat_occupancy_mesh(
+                    aligned_elevation,aligned_elevation['resolution'],aligned_elevation['origin'],
+                    float(global_to_scene[2,3]),plane_ids)
+                payload['metadata']['elevation_fill_lattice']={
+                    'resolution_m':aligned_elevation['resolution'],'origin_scene':aligned_elevation['origin'],
+                    'source':'occupancy_flat; original scene voxel XY lattice / 原占据铺平场景XY格网'}
             manifest['bev_map']=payload['bev_map']['metadata']
             encoded=json.dumps(payload,ensure_ascii=False,allow_nan=False,separators=(',',':')).replace('<','\\u003c')
             (scene_dir/'viewer.html').write_text(template.replace('__SCENE_DATA__',encoded),encoding='utf-8')
@@ -445,7 +623,11 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
 
 def write_index(output: Path,state: dict):
     links=''.join(f'<li><a href="{escape(scene["viewer"],quote=True)}">{escape(scene["name"])}</a> · <a href="{escape(scene["name"],quote=True)}/cleaning/index.html">清洗对比</a> — 已导出 {scene["frames"]} / 场景总帧 {scene["dataset_frames"]}；{("完整场景" if scene["complete"] else "部分帧")}</li>' for scene in state['scenes'])
-    (output/'index.html').write_text('<!doctype html><meta charset="utf-8"><title>nuScenes scene viewers</title><style>body{font:17px system-ui;max-width:1000px;margin:40px auto;padding:20px}li{margin:22px 0}a{color:#1764c1}</style><h1>nuScenes 场景时间轴 / Scene timelines</h1><p>每个场景独立 HTML：BEV点多边形路面 / Polygon surfaces、染色点云、时间轴、全部帧叠加和类别图层。离线打开，无需服务器。</p><ul>'+links+'</ul><p>全部帧叠加包含动态物体多时刻轨迹；多边形路面为预测/几何假设，不是真值。</p>',encoding='utf-8')
+    if state.get('temporal_relabel',{}).get('enabled'):
+        links+='<li>Adjacent-image relabeling / 邻帧图像补标：'+''.join(
+            f'<a href="{path.relative_to(output).as_posix()}">{escape(path.parent.name[:12])}</a> · '
+            for path in sorted(output.glob('*/temporal/*/index.html')))+'</li>'
+    (output/'index.html').write_text('<!doctype html><meta charset="utf-8"><title>nuScenes scene viewers</title><style>body{font:17px system-ui;max-width:1000px;margin:40px auto;padding:20px}li{margin:22px 0}a{color:#1764c1}</style><h1>nuScenes 场景时间轴 / Scene timelines</h1><p>Each scene HTML contains enabled surfaces, colored points and a timeline / 每个场景独立HTML包含已启用路面、染色点云、时间轴、全部帧叠加和类别图层。离线打开，无需服务器。</p><ul>'+links+'</ul><p>All-frame overlays retain moving-object trails; inferred surfaces are predictions / 全部帧叠加包含动态物体多时刻轨迹；推断路面为预测或几何假设，不是真值。</p>',encoding='utf-8')
 
 
 def parser():
@@ -457,35 +639,44 @@ def parser():
     p.add_argument('--samples',type=int,default=None,help='Frame count; default all saved frames with input-dir, otherwise 1; 0 means all selected')
     p.add_argument('--start-index',type=int,default=0)
     p.add_argument('--scenes',nargs='+');p.add_argument('--split',choices=('mini_val','mini_train','all'),default='mini_val')
-    p.add_argument('--bev-resolution',type=float,default=None,help='Polygon grid cell size in meters; saved metadata or 0.2 for generation')
-    p.add_argument('--bev-roi-size',type=float,default=None,help='Polygon square ROI size in meters; saved metadata or 100 for generation')
+    p.add_argument('--bev-resolution',type=float,default=None,help='BEV grid cell size in meters; saved metadata or 0.2 for generation')
+    p.add_argument('--bev-roi-size',type=float,default=None,help='BEV square ROI size in meters; saved metadata or 100 for generation')
     p.add_argument('--max-edge',type=float,default=None,help='Polygon max triangle edge; default reuse source configuration')
     p.add_argument('--map-resolution',type=float,default=.2,help='Common scene BEV Map cell size, meters')
     p.add_argument('--plane-classes',nargs='+',default=None,help='Names rendered as planes; default saved choice or sidewalk road')
+    p.add_argument('--compute-polygon',action='store_true',help='Compute inferred polygon planes from labeled LiDAR points')
     p.add_argument('--compute-grid-projection',action='store_true',help='Project saved SAM3 masks onto global Z=0 ground cells')
     p.add_argument('--grid-projection-samples',type=int,default=3,help='Samples per cell axis (1..8)')
     p.add_argument('--grid-projection-max-distance',type=float,default=80.,help='Maximum ground projection distance, meters')
+    p.add_argument('--compute-elevation-fill',action='store_true',help='Export a separate camera-voted surface using neighboring raw LiDAR heights')
+    p.add_argument('--elevation-fill-radius',type=int,default=2,help='Neighbor support radius in BEV cells (1..64)')
+    p.add_argument('--elevation-fill-max-distance',type=float,default=80.,help='Maximum elevation-fill projection distance, meters')
     p.add_argument('--occupancy-resolution',type=float,default=.5,help='3D occupancy voxel size in meters')
     p.add_argument('--classes-file',type=Path,default=ROOT/'tasks/nuscenes_sam3/config/six_classes.txt')
     add_filter_args(p)
+    add_temporal_args(p)
     p.add_argument('--device',choices=('cuda','cpu'),default='cuda')
     return p
 
 
 def main(argv=None):
-    args=parser().parse_args(argv);ensure_environment()
+    args=parser().parse_args(argv)
+    _validate_elevation_options(args.compute_elevation_fill,args.elevation_fill_radius,args.elevation_fill_max_distance)
+    ensure_environment()
     filter_config=config_from_args(args)
+    temporal_config=temporal_config_from_args(args)
     if args.samples is not None and args.samples<0 or args.start_index<0:raise ValueError('samples/start-index must be nonnegative')
     output=(args.output_dir or ROOT/'outputs/nuscenes_scene_viewer'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')).resolve()
     if output.exists() and (not output.is_dir() or any(output.iterdir())):raise FileExistsError(output)
     if args.input_dir:
         if args.start_index:raise ValueError('Saved input exports all selected frames in timestamp order; use --samples to limit')
-        return 0 if export_scenes(args.input_dir,output,args.dataset_dir,args.scenes,args.samples or 0,max_edge=args.max_edge,map_resolution=args.map_resolution,plane_classes=args.plane_classes,point_filter=filter_config,bev_resolution=args.bev_resolution,bev_roi_size=args.bev_roi_size,compute_grid_projection=args.compute_grid_projection,grid_projection_samples=args.grid_projection_samples,grid_projection_max_distance=args.grid_projection_max_distance,occupancy_resolution=args.occupancy_resolution,version=args.version) else 1
+        return 0 if export_scenes(args.input_dir,output,args.dataset_dir,args.scenes,args.samples or 0,max_edge=args.max_edge,map_resolution=args.map_resolution,plane_classes=args.plane_classes,point_filter=filter_config,bev_resolution=args.bev_resolution,bev_roi_size=args.bev_roi_size,compute_grid_projection=args.compute_grid_projection,grid_projection_samples=args.grid_projection_samples,grid_projection_max_distance=args.grid_projection_max_distance,occupancy_resolution=args.occupancy_resolution,version=args.version,temporal_relabel=temporal_config,compute_elevation_fill=args.compute_elevation_fill,elevation_fill_radius=args.elevation_fill_radius,elevation_fill_max_distance=args.elevation_fill_max_distance,compute_polygon=args.compute_polygon) else 1
     dataset=CameraFrames(args.dataset_dir,version=args.version)
     available=dataset.frames(args.split,args.scenes)
     if args.start_index>=len(available):raise ValueError('No selected frames')
     count=args.samples if args.samples is not None else 1
     if count==0:count=len(available)-args.start_index
+    del available,dataset
     from tasks.nuscenes_sam3.python.six_class import main as run_six
     segmentation=output/'segmentation'
     command=['--dataset-dir',str(args.dataset_dir),'--version',args.version,'--samples',str(count),'--start-index',str(args.start_index),
@@ -494,14 +685,19 @@ def main(argv=None):
     command+=['--classes-file',str(args.classes_file),
               '--bev-resolution',str(args.bev_resolution if args.bev_resolution is not None else .2),
               '--bev-roi-size',str(args.bev_roi_size if args.bev_roi_size is not None else 100.)]
+    if args.compute_polygon:command+=['--compute-polygon']
     if args.plane_classes:command+=['--plane-classes',*args.plane_classes]
     command+=['--point-filter',filter_config['algorithm']]
     for key in ('sor_k','sor_std','dbscan_eps','dbscan_min_samples','cluster_policy','min_cluster_size','cluster_ratio'):
         command+=['--'+key.replace('_','-'),str(filter_config[key])]
     if args.scenes:command+=['--scenes',*args.scenes]
     if args.max_edge is not None:command+=['--max-edge',str(args.max_edge)]
+    if temporal_config['enabled']:
+        command+=['--temporal-relabel']
+        for key in ('max_time_gap','depth_tolerance','depth_relative','pixel_radius','min_votes'):
+            command+=['--temporal-'+key.replace('_','-'),str(temporal_config[key])]
     run_six(command)
-    export_scenes(segmentation,output/'scenes',args.dataset_dir,args.scenes,0,max_edge=args.max_edge,map_resolution=args.map_resolution,plane_classes=args.plane_classes,point_filter=filter_config,bev_resolution=args.bev_resolution,bev_roi_size=args.bev_roi_size,compute_grid_projection=args.compute_grid_projection,grid_projection_samples=args.grid_projection_samples,grid_projection_max_distance=args.grid_projection_max_distance,occupancy_resolution=args.occupancy_resolution,version=args.version)
+    export_scenes(segmentation,output/'scenes',args.dataset_dir,args.scenes,0,max_edge=args.max_edge,map_resolution=args.map_resolution,plane_classes=args.plane_classes,point_filter=filter_config,bev_resolution=args.bev_resolution,bev_roi_size=args.bev_roi_size,compute_grid_projection=args.compute_grid_projection,grid_projection_samples=args.grid_projection_samples,grid_projection_max_distance=args.grid_projection_max_distance,occupancy_resolution=args.occupancy_resolution,version=args.version,temporal_relabel=temporal_config,compute_elevation_fill=args.compute_elevation_fill,elevation_fill_radius=args.elevation_fill_radius,elevation_fill_max_distance=args.elevation_fill_max_distance,compute_polygon=args.compute_polygon)
     print(f'Complete new run: {output/"scenes/index.html"}',flush=True)
     return 0
 

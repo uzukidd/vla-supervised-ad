@@ -43,6 +43,27 @@ class CameraFrames:
                 if name in channels:raise ValueError('Duplicate camera keyframe')
                 channels[name]=row
 
+    @classmethod
+    def from_dataset(cls,dataset):
+        """Reuse existing metadata records without parsing trainval JSON again.
+
+        中文：复用现有元数据记录，避免在模型驻留时重复读取完整 trainval。
+        """
+        result=cls.__new__(cls)
+        result.root=Path(dataset.root)
+        result.version=dataset.version
+        source=getattr(dataset,'tables',None)
+        if source is None:source=dataset._tables
+        required=('scene','sample','sample_data','sensor','calibrated_sensor','ego_pose')
+        result.tables={name:source[name] for name in required}
+        existing=getattr(dataset,'channels',None)
+        if existing is not None:
+            result.channels=existing
+        else:
+            result.channels={token:{name:record for name,record in channels.items() if name in CAMERAS}
+                             for token,channels in dataset._keyframes.items()}
+        return result
+
     def frames(self, split='mini_val', scenes=None):
         splits={'mini_val':{'scene-0103','scene-0916'},'mini_train':{'scene-0061','scene-0553','scene-0655','scene-0757','scene-0796','scene-1077','scene-1094','scene-1100'}}
         available={row['name'] for row in self.tables['scene'].values()}

@@ -159,6 +159,61 @@ class SceneBevMapTests(unittest.TestCase):
                     np.testing.assert_array_equal(np.asarray(image)[0,0],[12,34,56])
                     np.testing.assert_array_equal(np.asarray(image)[0,1],[255,255,255])
 
+    def test_elevation_maps_use_yaw_transform_frame_votes_and_actual_mesh_heights(self):
+        from tasks.nuscenes_sam3.python.scene_export import elevation_cells_to_triangles
+        scene_to_global=np.eye(4);scene_to_global[:3,3]=[10,20,3]
+        bev_to_global=np.eye(4);bev_to_global[:2,:2]=[[0,-1],[1,0]];bev_to_global[:2,3]=[11,20]
+        global_to_scene=np.linalg.inv(scene_to_global)
+        classes=[{'id':cid,'name':str(cid),'color':[12,34,56]} for cid in (0,3,7)]
+        manifest={'classes':classes,'metadata':{'scene_to_global':scene_to_global.tolist(),
+                  'plane_class_ids':[3,7]},'frames':[]}
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/'source';source.mkdir()
+            for index,labels in enumerate((np.array([[7,0],[3,7]],np.uint8),np.array([[3,0],[3,7]],np.uint8))):
+                record={'sample_token':f'frame{index}','resolution_m':1.,'roi_size_m':2.}
+                # Exercise manifest calibration precedence and NPZ fallback in one scene.
+                if index==0:record['elevation_fill_to_global']=bev_to_global.tolist()
+                manifest['frames'].append(record)
+                heights=np.where(labels==3,5.+index*4,13.+index*4)
+                np.savez(source/f'frame{index}.npz',polygon_labels=np.zeros((2,2),np.uint8),
+                    polygon_3_triangles_scene=np.empty((0,3),np.float32),polygon_7_triangles_scene=np.empty((0,3),np.float32),
+                    elevation_fill_labels=labels,elevation_fill_to_global=(np.eye(4) if index==0 else bev_to_global),
+                    elevation_fill_3_triangles_scene=elevation_cells_to_triangles(labels,heights,3,1.,2.,bev_to_global,global_to_scene),
+                    elevation_fill_7_triangles_scene=elevation_cells_to_triangles(labels,heights,7,1.,2.,bev_to_global,global_to_scene),
+                    xyz_lidar=np.empty((0,3)),labels=np.empty(0,np.uint8),lidar_to_global=scene_to_global)
+            output=root/'output';output.mkdir()
+            with patch('tasks.nuscenes_sam3.python.scene_bev_map.fuse_maps',wraps=fuse_maps) as fuse:
+                maps=build_scene_maps(output,manifest,1.,source)
+            self.assertEqual(fuse.call_count,2)  # Polygon and elevation only; flat reuses elevation votes.
+            self.assertEqual(maps['grid']['x_min'],0.)
+            self.assertEqual(maps['grid']['x_max'],2.)
+            self.assertEqual(maps['fused']['elevation_fill_flat']['class_heights_scene'],{'3':-3.,'7':-3.})
+            self.assertEqual(maps['metadata']['methods']['elevation_fill_flat'],maps['metadata']['methods']['elevation_fill'])
+            self.assertEqual(maps['fused']['elevation_fill']['class_heights_scene'],{'3':4.,'7':12.})
+            self.assertIn('inferred cells',maps['metadata']['elevation_fill']['fusion'])
+            self.assertIn('observed_mask',maps['metadata']['elevation_fill']['provenance'])
+            expected=[np.array([[0,7],[7,3]],np.uint8),np.array([[0,7],[3,3]],np.uint8)]
+            for index in range(2):
+                with np.load(output/f'bev_map/frame{index}.npz') as archive:
+                    np.testing.assert_array_equal(archive['elevation_fill_labels'],expected[index])
+                    np.testing.assert_array_equal(archive['elevation_fill_flat_labels'],expected[index])
+                    self.assertEqual(float(archive['elevation_fill_flat_plane_z_scene']),-3.)
+                self.assertEqual(maps['frames'][index]['elevation_fill_flat']['class_heights_scene'],{'3':-3.,'7':-3.})
+            with np.load(output/'bev_map/elevation_fill_fused.npz') as archive, \
+                 np.load(output/'bev_map/elevation_fill_flat_fused.npz',allow_pickle=False) as flattened:
+                for key in archive.files:np.testing.assert_array_equal(flattened[key],archive[key],err_msg=key)
+                self.assertTrue(all(flattened[key].dtype.kind!='O' for key in flattened.files))
+                self.assertEqual(float(flattened['plane_z_scene']),-3.)
+                np.testing.assert_array_equal(flattened['class_heights_scene'],[-3.,-3.])
+                np.testing.assert_array_equal(archive['labels'],[[0,7],[3,3]])
+                np.testing.assert_array_equal(archive['observation_count'],[[0,2],[2,2]])
+                np.testing.assert_array_equal(archive['conflict'],[[False,False],[True,False]])
+                np.testing.assert_array_equal(archive['tie'],archive['conflict'])
+            for suffix in ('map.png','conflicts.png'):
+                with Image.open(output/f'bev_map/elevation_fill_{suffix}') as original, \
+                     Image.open(output/f'bev_map/elevation_fill_flat_{suffix}') as flattened:
+                    np.testing.assert_array_equal(np.asarray(original),np.asarray(flattened))
+
     def test_fused_display_heights_use_equal_frame_weight_and_skip_empty_geometry(self):
         classes=[{'id':cid,'name':str(cid),'color':[12,34,56]} for cid in (0,3,7)]
         manifest={'classes':classes,'metadata':{'scene_to_global':np.eye(4).tolist(),
@@ -173,8 +228,9 @@ class SceneBevMapTests(unittest.TestCase):
                                           'grid_projection_to_global':np.eye(4).tolist()})
                 labels=np.array([[3,7],[3,7]],np.uint8)
                 data={'xyz_lidar':np.array([[0,0,99],[0,0,100]],np.float32),
-                      'labels':np.array([3,7],np.uint8),'lidar_to_global':np.eye(4)}
-                for method in ('polygon','ipm','grid_projection'):
+                      'labels':np.array([3,7],np.uint8),'lidar_to_global':np.eye(4),
+                      'elevation_fill_to_global':np.eye(4)}
+                for method in ('polygon','ipm','grid_projection','elevation_fill'):
                     data[f'{method}_labels']=labels if height is not None else np.zeros((2,2),np.uint8)
                     for cid in (3,7):
                         geometry=np.tile(triangle,(copies,1))
@@ -188,6 +244,7 @@ class SceneBevMapTests(unittest.TestCase):
             maps=build_scene_maps(output,manifest,1.,source)
             self.assertEqual(maps['fused']['polygon']['class_heights_scene'],{'3':4.,'7':14.})
             self.assertEqual(maps['fused']['ipm']['class_heights_scene'],{'3':5.,'7':15.})
+            self.assertEqual(maps['fused']['elevation_fill']['class_heights_scene'],{'3':4.,'7':14.})
             self.assertEqual(maps['fused']['grid_projection']['class_heights_scene'],{'3':0.,'7':0.})
             for method in maps['fused']:
                 with np.load(output/f'bev_map/{method}_fused.npz') as archive:
@@ -307,6 +364,103 @@ class SceneBevMapTests(unittest.TestCase):
                 build_scene_maps(root/'invalid',manifest,1.,source,{**flat,'fused':invalid})
             with self.assertRaisesRegex(ValueError,'align with manifest'):
                 build_scene_maps(root/'invalid',manifest,1.,source,{**flat,'frames':[]})
+
+    def test_aligned_elevation_preserves_original_fused_lattice_and_votes_only_inferred(self):
+        classes=[{'id':cid,'name':str(cid),'color':[12,34,56]} for cid in (0,3,7)]
+        scene_to_global=np.eye(4);scene_to_global[:3,3]=[10,20,3]
+        scene_to_global[:2,:2]=[[0,-1],[1,0]]
+        manifest={'classes':classes,'metadata':{'scene_to_global':scene_to_global.tolist(),
+                  'plane_class_ids':[7,3]},'frames':[]}
+        def sparse(indices,ids):
+            return {'indices':indices,'class_ids':ids,'point_counts':[1]*len(ids),
+                    'cell_count':len(ids),'point_count':len(ids)}
+        flat={'resolution':.5,'origin':[-.25,.125],'plane_z_scene':-3.,
+              'frames':[sparse([[0,0]],[3]) for _ in range(4)],
+              'fused':sparse([[0,0],[4,0]],[7,3]),'metadata':{'source':'original'}}
+        data=[([[0,0],[1,0],[2,0],[3,0],[-1,-1]],[3,3,7,3,7],[200.,8.,10.,90.,5.],[False,True,True,False,True]),
+              ([[0,0],[1,0],[2,0]],[7,7,3],[10.,100.,90.],[False,True,True]),
+              ([[0,0],[2,0]],[7,7],[14,14],[False,True]),([],[],[],[])]
+        triangle=np.array([[-2,-1,1],[3,-1,1],[3,1,1]],np.float32)
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/'source';source.mkdir()
+            for i,(indices,ids,heights,inferred) in enumerate(data):
+                manifest['frames'].append({'sample_token':f'frame{i}','resolution_m':.2,'roi_size_m':1.})
+                np.savez(source/f'frame{i}.npz',polygon_labels=np.zeros((5,5),np.uint8),
+                    polygon_3_triangles_scene=triangle,polygon_7_triangles_scene=np.empty((0,3)),
+                    # New elevation grids are rectangular and need no legacy square-grid transform.
+                    elevation_fill_labels=np.zeros((2,5),np.uint8),
+                    elevation_fill_3_triangles_scene=triangle,elevation_fill_7_triangles_scene=triangle,
+                    elevation_fill_sparse_indices=np.asarray(indices,np.int64).reshape(-1,2),
+                    elevation_fill_sparse_class_ids=np.asarray(ids,np.uint8),
+                    elevation_fill_sparse_heights_global=np.asarray(heights),
+                    elevation_fill_sparse_inferred_mask=np.asarray(inferred,bool),
+                    elevation_fill_resolution_m=np.asarray(.5),
+                    elevation_fill_lattice_origin_scene=np.asarray(flat['origin']),
+                    elevation_fill_grid_origin_scene=np.array([-.5,-.5]),
+                    xyz_lidar=np.empty((0,3)),labels=np.empty(0,np.uint8),lidar_to_global=scene_to_global)
+            previous=None
+            for display_resolution in (.2,.3,.5):
+                output=root/str(display_resolution);output.mkdir()
+                with patch('tasks.nuscenes_sam3.python.scene_bev_map.fuse_maps',wraps=fuse_maps) as fuse:
+                    maps=build_scene_maps(output,manifest,display_resolution,source,flat)
+                self.assertEqual(fuse.call_count,1)  # Only polygon uses dense-grid voting.
+                self.assertEqual(maps['grid']['resolution'],display_resolution)
+                aligned=maps['aligned_elevation_fill']
+                self.assertEqual(aligned['resolution'],.5);self.assertEqual(aligned['origin'],flat['origin'])
+                np.testing.assert_array_equal(aligned['indices'],[[-1,-1],[0,0],[1,0],[2,0],[4,0]])
+                np.testing.assert_array_equal(aligned['class_ids'],[7,7,3,7,3])
+                np.testing.assert_array_equal(aligned['inferred_mask'],[True,False,True,True,False])
+                np.testing.assert_allclose(aligned['heights_global'],[5.,12.,8.,12.,0.])
+                np.testing.assert_allclose(aligned['heights_scene'],[2.,9.,5.,9.,-3.])
+                np.testing.assert_array_equal(aligned['observation_count'],[1,2,2,3,0])
+                np.testing.assert_array_equal(aligned['tie'],[False,False,True,False,False])
+                np.testing.assert_array_equal(aligned['conflict'],[False,False,True,True,False])
+                if previous is not None:self.assertEqual(aligned,previous)
+                previous=aligned
+                grid=maps['grid'];self.assertLessEqual(grid['x_min'],-2.);self.assertGreaterEqual(grid['x_max'],3.)
+                def sampled(indices,ids):
+                    lookup={tuple(index):cid for index,cid in zip(indices,ids)}
+                    return np.asarray([[lookup.get((int(np.floor((grid['x_min']+(col+.5)*display_resolution-flat['origin'][0])/.5)),
+                                                    int(np.floor((grid['y_max']-(row+.5)*display_resolution-flat['origin'][1])/.5))),0)
+                                        for col in range(grid['width'])] for row in range(grid['height'])],np.uint8)
+                wanted=sampled(aligned['indices'],aligned['class_ids'])
+                with np.load(output/'bev_map/elevation_fill_fused.npz') as archive, \
+                     np.load(output/'bev_map/elevation_fill_flat_fused.npz',allow_pickle=False) as flattened:
+                    for key in archive.files:
+                        if key not in ('heights_global','heights_scene'):
+                            np.testing.assert_array_equal(flattened[key],archive[key],err_msg=key)
+                    np.testing.assert_array_equal(flattened['heights_global'][wanted!=0],0.)
+                    np.testing.assert_array_equal(flattened['heights_scene'][wanted!=0],-3.)
+                    self.assertTrue(np.isnan(flattened['heights_global'][wanted==0]).all())
+                    self.assertTrue(np.isnan(flattened['heights_scene'][wanted==0]).all())
+                    self.assertTrue(all(flattened[key].dtype.kind!='O' for key in flattened.files))
+                    np.testing.assert_array_equal(archive['labels'],wanted)
+                    self.assertTrue(np.isnan(archive['heights_global'][wanted==0]).all())
+                    np.testing.assert_array_equal(archive['class_ids'],[7,3])
+                for i,(indices,ids,_,_) in enumerate(data):
+                    with np.load(output/f'bev_map/frame{i}.npz') as archive:
+                        np.testing.assert_array_equal(archive['elevation_fill_labels'],sampled(indices,ids))
+                        np.testing.assert_array_equal(archive['elevation_fill_flat_labels'],archive['elevation_fill_labels'])
+                    self.assertEqual(maps['frames'][i]['elevation_fill_flat']['class_heights_scene'],{'7':-3.,'3':-3.})
+                for key in ('runs','cells','class_cells','conflict_cells'):
+                    self.assertEqual(maps['fused']['elevation_fill_flat'][key],maps['fused']['elevation_fill'][key])
+                self.assertEqual(maps['fused']['elevation_fill_flat']['class_heights_scene'],{'7':-3.,'3':-3.})
+                self.assertEqual(maps['metadata']['methods']['elevation_fill_flat'],maps['metadata']['methods']['elevation_fill'])
+                self.assertEqual(maps['metadata']['elevation_fill_flat']['plane_z_scene'],-3.)
+                with np.load(output/'bev_map/elevation_fill_aligned_fused.npz',allow_pickle=False) as archive:
+                    for key in ('indices','class_ids','heights_global','heights_scene','inferred_mask'):
+                        np.testing.assert_array_equal(archive[key],aligned[key])
+                    self.assertEqual(float(archive['resolution']),.5)
+                    self.assertTrue(all(archive[key].dtype.kind!='O' for key in archive.files))
+                self.assertIn('Preserve every occupancy_flat.fused',maps['metadata']['elevation_fill']['preserve_policy'])
+                self.assertEqual(maps['metadata']['elevation_fill']['lattice_origin_scene'],flat['origin'])
+            invalid=root/'invalid-source';invalid.mkdir()
+            for path in source.glob('*.npz'):
+                with np.load(path) as archive:arrays={key:archive[key] for key in archive.files}
+                arrays['elevation_fill_resolution_m']=np.asarray(.2)
+                np.savez(invalid/path.name,**arrays)
+            with self.assertRaisesRegex(ValueError,'must match occupancy_flat'):
+                build_scene_maps(root/'invalid',manifest,.2,invalid,flat)
 
     def test_grid_rounds_outwards_and_limits_memory(self):
         grid=grid_spec(np.array([[-1.01,-2.01],[2.01,1.01]]),.2)

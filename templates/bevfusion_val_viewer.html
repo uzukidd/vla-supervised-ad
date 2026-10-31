@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>BEVFusion · Validation Explorer</title>
+<style>
+:root{--bg:#0c121c;--panel:#141e2c;--panel2:#1a2636;--line:#2b3a4f;--text:#e5edf8;--muted:#9baec5;--accent:#69d6cf;--blue:#8db9ff;--red:#fb8791;--radius:12px;font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color:var(--text);background:var(--bg)}
+*{box-sizing:border-box}body{margin:0}button,input,select{font:inherit}button,select{color:var(--text);background:var(--panel2);border:1px solid var(--line);border-radius:7px;padding:8px 10px}button,a,input,select{accent-color:var(--accent)}button{cursor:pointer;transition:border-color .15s}button:hover{border-color:var(--accent)}button:disabled{cursor:default;opacity:.45}button.primary{background:#164a50;border-color:#398680}a{color:var(--blue);text-underline-offset:3px}input[type=range]{width:100%;min-width:65px}input[type=checkbox]{width:16px;height:16px}select{max-width:100%}h1,h2,h3,p{margin:0}header{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:24px 28px;border-bottom:1px solid var(--line);background:linear-gradient(120deg,#18283b,#101924)}.eyebrow{font-size:11px;letter-spacing:.17em;text-transform:uppercase;color:var(--accent);font-weight:700;margin-bottom:7px}h1{font-size:24px;font-weight:650;letter-spacing:-.6px}.subtitle{color:var(--muted);font-size:12px;margin-top:8px;line-height:1.6}.header-actions{display:flex;align-items:center;gap:12px;flex-shrink:0}#languageToggle{font-size:15px;font-weight:700;border-color:var(--accent);color:var(--accent);padding:10px 17px}.badge{display:inline-block;font-size:11px;border:1px solid var(--line);padding:4px 7px;border-radius:5px;color:var(--muted)}main{padding:20px 26px 30px;max-width:2100px;margin:auto}.toolbar,.panel,.side-card,.notes,.camera-section{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius)}.toolbar{padding:15px 18px;margin-bottom:14px}.control-row{display:flex;align-items:flex-end;gap:16px;flex-wrap:wrap}.control-row+.control-row{border-top:1px solid var(--line);margin-top:14px;padding-top:14px}.field{display:flex;flex-direction:column;gap:7px;min-width:130px}.field label,.field-label{font-size:11px;font-weight:650;color:var(--muted);letter-spacing:.04em}.scene-field{min-width:205px}.timeline-field{flex:1;min-width:220px}.frame-controls{display:flex;gap:6px}.field-head{display:flex;justify-content:space-between;gap:15px}.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px}.inline{display:flex;align-items:center;gap:8px}.threshold-field{width:180px}.checkbox-field{padding-bottom:8px;font-size:12px;color:var(--muted)}.toolbar-spacer{flex:1}.hint{font-size:11px;line-height:1.65;color:var(--muted)}#modeNote{margin-top:11px;min-height:19px}.workspace{display:grid;grid-template-columns:minmax(0,1fr) 308px;gap:14px;align-items:start}.views{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.panel{overflow:hidden;min-width:0}.panel-head{padding:13px 14px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line)}h2{font-size:13px;letter-spacing:.015em}.panel-tag{font-size:10px;color:var(--muted)}.canvas-wrap{position:relative;aspect-ratio:1;background:#0d1520;overflow:hidden}.canvas-wrap canvas{display:block;width:100%;height:100%;touch-action:none;cursor:crosshair}.axis-x{position:absolute;top:8px;left:50%;transform:translateX(-50%);color:#c7d5e8;font-size:10px;pointer-events:none;background:#0d1520b8;padding:2px 5px;border-radius:3px}.axis-y{position:absolute;top:50%;left:5px;color:#c7d5e8;font-size:10px;pointer-events:none;background:#0d1520b8;padding:2px 4px;border-radius:3px}.legend{padding:10px 12px;display:flex;gap:9px;flex-wrap:wrap;font-size:10px;line-height:1.6;color:var(--muted);min-height:52px}.swatch{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;vertical-align:middle}.below-views{margin-top:12px;display:flex;justify-content:space-between;gap:15px;align-items:center;flex-wrap:wrap}.status{font-size:12px;line-height:1.7;color:var(--muted)}.status[data-kind=error]{color:var(--red)}.status[data-kind=loading]{color:var(--accent)}#hoverInfo{margin-top:12px;padding:12px 14px;min-height:60px;border:1px solid var(--line);border-radius:8px;line-height:1.8;color:var(--muted);font-size:11px;overflow-wrap:anywhere}.hover-probs{display:flex;gap:12px;flex-wrap:wrap}.side-card{padding:15px;margin-bottom:12px}.side-title{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.side-title h2{font-size:12px}.metric-number{font-size:28px;letter-spacing:-1px;color:var(--accent);font-weight:600}.metric-caption{font-size:10px;line-height:1.6;color:var(--muted)}table{width:100%;border-collapse:collapse;font-size:11px;margin-top:11px}th{text-align:right;color:var(--muted);font-size:10px;font-weight:500}th:first-child,td:first-child{text-align:left}td{text-align:right;padding:9px 0;border-bottom:1px solid #263448}td:first-child{white-space:nowrap}tr.active td{color:var(--accent)}.metric-note{font-size:10px;line-height:1.7;color:var(--muted);margin-top:10px}.summary-select{width:100%;font-size:11px;padding:7px}.camera-section{margin-top:14px;padding:15px}.section-head{display:flex;justify-content:space-between;gap:16px;align-items:center;margin-bottom:12px}.camera-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:9px}.camera-tile{padding:0;overflow:hidden;text-align:left;min-width:0;background:#101925}.camera-tile img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block}.camera-tile .camera-name{padding:7px 8px;font-size:10px;color:var(--muted)}.camera-placeholder{aspect-ratio:16/9;display:grid;place-items:center;font-size:11px;color:var(--muted)}.notes{margin-top:15px;padding:17px 19px;font-size:12px;line-height:1.85;color:var(--muted)}.notes h2{color:var(--text);margin-bottom:7px}.notes ul{padding-left:20px;margin:8px 0}.notes p+p{margin-top:6px}details summary{cursor:pointer;color:var(--text);font-size:12px}.notes details+details{margin-top:14px}#zh{scroll-margin-top:20px}.modal[hidden]{display:none}.modal{position:fixed;inset:0;background:#050a12ed;z-index:10;display:flex;align-items:center;justify-content:center;padding:55px 35px}.modal img{max-width:95vw;max-height:82vh;object-fit:contain}.modal-top{position:absolute;top:18px;left:28px;right:28px;display:flex;justify-content:space-between;align-items:center}.modal-caption{font-size:13px;color:var(--muted)}.prob-scale{height:7px;width:100%;background:linear-gradient(90deg,#101925,#355c88,#42b9c3,#ffeb97);border-radius:3px;margin-top:5px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}footer{padding-top:18px;text-align:center;font-size:10px;color:var(--muted)}
+@media(min-width:1600px){.workspace{grid-template-columns:minmax(0,1fr) 330px}}
+@media(max-width:1150px){.workspace{grid-template-columns:1fr}.sidebar{display:grid;grid-template-columns:1fr 1fr;gap:12px}.side-card{margin-bottom:0}.camera-grid{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:700px){header{padding:18px;align-items:flex-start}h1{font-size:19px}.header-actions{flex-direction:column;gap:7px}main{padding:12px}.views{grid-template-columns:1fr}.canvas-wrap{max-height:70vh}.sidebar{grid-template-columns:1fr}.camera-grid{grid-template-columns:repeat(2,1fr)}.toolbar{padding:12px}.control-row{gap:12px}.field{min-width:110px}.scene-field{flex:1}.threshold-field{flex:1}.badge{display:none}}
+</style>
+</head>
+<body>
+<header>
+ <div><div class="eyebrow">BEVFusion / nuScenes</div><h1 data-i18n="title">Validation Explorer</h1><p class="subtitle" id="identity"></p></div>
+ <div class="header-actions"><button id="languageToggle" type="button" aria-label="Switch language to Chinese">中文</button><a href="#zh" id="chineseLink">中文说明 ↗</a><span class="badge" data-i18n="offline">OFFLINE · LOCAL DATA</span></div>
+</header>
+<main>
+ <section class="toolbar" aria-label="Viewer controls">
+  <div class="control-row">
+   <div class="field scene-field"><label for="sceneSelect" data-i18n="scene">Scene</label><select id="sceneSelect"></select></div>
+   <div class="field"><span class="field-label" data-i18n="navigation">Frame navigation</span><div class="frame-controls"><button id="prevFrame" type="button" aria-label="Previous frame">←</button><button id="playPause" type="button" class="primary" data-i18n="play">Play</button><button id="nextFrame" type="button" aria-label="Next frame">→</button></div></div>
+   <div class="field timeline-field"><div class="field-head"><label for="frameSlider" data-i18n="timeline">Timeline</label><output id="frameCounter" class="mono"></output></div><input id="frameSlider" type="range" min="0" max="0" value="0" step="1"></div>
+   <div class="field" style="min-width:95px"><label for="playSpeed" data-i18n="speed">Playback speed</label><select id="playSpeed"><option value="5">5 FPS</option><option value="2">2 FPS</option><option value="1">1 FPS</option><option value="10">10 FPS</option></select></div>
+  </div>
+  <div class="control-row">
+   <div class="field"><label for="classSelect" data-i18n="classLabel">Semantic class</label><select id="classSelect"></select></div>
+   <div class="field" style="min-width:220px"><label for="modeSelect" data-i18n="modeLabel">Prediction display</label><select id="modeSelect"><option value="mask" data-i18n="maskMode">Independent threshold masks</option><option value="argmax" data-i18n="argmaxMode">Argmax · exclusive class</option><option value="probability" data-i18n="probMode">Probability · single class</option></select></div>
+   <div class="field threshold-field"><div class="field-head"><label for="threshold" data-i18n="thresholdLabel">Threshold</label><output id="thresholdValue" class="mono">0.50</output></div><input id="threshold" type="range" min="0" max="1" step="0.01" value="0.5"></div>
+   <label class="inline checkbox-field"><input id="showUnknown" type="checkbox" checked><span data-i18n="maskUnknown">Show predictions in unknown regions</span></label>
+   <div class="toolbar-spacer"></div><button id="resetView" type="button" data-i18n="reset">Reset view</button>
+  </div>
+  <p id="modeNote" class="hint"></p>
+ </section>
+ <div class="workspace">
+  <section class="visual-area">
+   <div class="views">
+    <article class="panel"><div class="panel-head"><h2 data-i18n="groundTruth">Teacher labels</h2><span class="panel-tag" data-i18n="reference">TEACHER</span></div><div class="canvas-wrap"><canvas id="gtCanvas" aria-label="Teacher labels bird's-eye view"></canvas><span class="axis-x">↑ +Y (front)</span><span class="axis-y">→ +X</span></div><div id="gtLegend" class="legend"></div></article>
+    <article class="panel"><div class="panel-head"><h2 id="predictionTitle" data-i18n="prediction">Prediction</h2><span class="panel-tag" id="predTag">MASKS</span></div><div class="canvas-wrap"><canvas id="predCanvas" aria-label="Predicted bird's-eye view"></canvas><span class="axis-x">↑ +Y (front)</span><span class="axis-y">→ +X</span></div><div id="predLegend" class="legend"></div></article>
+    <article class="panel"><div class="panel-head"><h2 id="errorTitle" data-i18n="errorMap">Error on valid cells</h2><span class="panel-tag" data-i18n="validOnly">VALID ONLY</span></div><div class="canvas-wrap"><canvas id="errorCanvas" aria-label="Prediction error on valid cells"></canvas><span class="axis-x">↑ +Y (front)</span><span class="axis-y">→ +X</span></div><div id="errorLegend" class="legend"></div></article>
+   </div>
+   <div class="below-views"><div id="status" class="status" role="status" aria-live="polite"></div><div class="inline"><a id="npzLink" download hidden data-i18n="download">Download NPZ</a><button id="exportPng" type="button" data-i18n="export">Export panels PNG</button></div></div>
+   <div id="hoverInfo" aria-live="off"></div><p class="hint" style="margin-top:7px" data-i18n="gestureHint">Drag to pan · wheel to zoom · views are linked · ← / → frames · Space play / pause</p>
+  </section>
+  <aside class="sidebar">
+   <section class="side-card"><div class="side-title"><h2 data-i18n="frameMetrics">Current frame</h2><span class="badge" id="dynamicMode">MASK @ 0.50</span></div><div class="metric-number" id="dynamicMiou">—</div><div class="metric-caption" id="dynamicCaption"></div><table><thead><tr><th data-i18n="classLabel">Semantic class</th><th>IoU</th><th data-i18n="support">Support</th></tr></thead><tbody id="dynamicMetrics"></tbody></table><p class="metric-note" id="dynamicNote"></p></section>
+   <section class="side-card"><div class="side-title"><h2 data-i18n="fixedSummary">Fixed threshold summary</h2><span class="badge">τ = 0.50</span></div><select id="summaryScope" class="summary-select"><option value="overall" data-i18n="overall">All validation frames</option><option value="scene" data-i18n="currentScene">Current scene</option></select><div class="metric-number" id="fixedMiou" style="margin-top:12px">—</div><div class="metric-caption" data-i18n="fixedCaption">Independent masks · fixed threshold 0.50</div><table><thead><tr><th data-i18n="classLabel">Semantic class</th><th>IoU</th><th data-i18n="support">Support</th></tr></thead><tbody id="fixedMetrics"></tbody></table><p class="metric-note" data-i18n="supportNote">Support = teacher-positive cells in the known-valid region. Classes absent from teacher labels have IoU —; their false positives are retained.</p></section>
+  </aside>
+ </div>
+ <section class="camera-section"><div class="section-head"><h2 data-i18n="cameraViews">Camera context</h2><span class="hint" data-i18n="cameraHint">Six views · click to enlarge</span></div><div id="cameraGrid" class="camera-grid"></div></section>
+ <section class="notes"><details open><summary data-i18n="readingGuide">Reading this view</summary><p id="readingGuide" style="margin-top:8px"></p><ul id="limitations"></ul></details><details id="zh"><summary>中文说明 · 使用与评估口径</summary><p style="margin-top:8px">本页可直接以 file:// 打开；所有元数据均已内嵌，仅在切换帧时通过本地脚本加载预测。顶部“中文”按钮可切换主要界面文字。</p><p>三视图坐标一致：原数组仍为 [X,Y]；按指定显示约定，屏幕横坐标沿 +X 向右、纵坐标沿 +Y 向上，车头为 +Y。拖动或滚轮会同步平移、缩放；方向键切帧，空格播放或暂停。坐标以栅格中心的米制位置显示。</p><p>独立阈值模式对四个类别分别判定，允许同一位置多个类别同时为真；“全部类别”用超过阈值的最大概率类别着色，重叠位置保留高亮纹理。概率模式需要选择单个类别。互斥最大值模式不应用阈值，不能与独立阈值指标混为一谈。</p><p>参考标注为教师标签，并非独立人工真值；验证集已用于检查点选择。预测默认展示整个栅格，未知区域不覆盖预测；教师标签未知区域为灰色，误差和所有指标仅在已知且有效区域计算。侧栏上半部由当前帧实时计算，下半部为生成时预计算的 0.50 固定阈值全集或场景汇总。支持数为有效区域内教师标签各类别的正例数；教师标签缺失类别的 IoU 显示“—”，假阳性仍保留。</p><p>类别包括人行道、道路、植被、人行横道；它们不是目标框或停车位标注。六相机图像仅提供场景背景，点击可放大。下载链接保留原始预测 NPZ，PNG 导出包含当前三面板。</p></details></section>
+ <footer data-i18n="footer">Local validation artifact · inspect model outputs alongside evaluation coverage</footer>
+</main>
+<div id="cameraModal" class="modal" role="dialog" aria-modal="true" aria-label="Enlarged camera view" hidden><div class="modal-top"><span id="modalCaption" class="modal-caption"></span><button id="closeModal" type="button" data-i18n="close">Close</button></div><img id="modalImage" alt=""></div>
+<script id="bev-manifest" type="application/json">__BEV_MANIFEST_JSON__</script>
+<script>
+(function () {
+'use strict';
+const $ = id => document.getElementById(id);
+const text = {
+ en: {title:'Validation Explorer',offline:'OFFLINE · LOCAL DATA',scene:'Scene',navigation:'Frame navigation',timeline:'Timeline',speed:'Playback speed',play:'Play',pause:'Pause',classLabel:'Semantic class',modeLabel:'Prediction display',maskMode:'Independent threshold masks',argmaxMode:'Argmax · exclusive class',probMode:'Probability · single class',thresholdLabel:'Threshold',maskUnknown:'Show predictions in unknown regions',reset:'Reset view',groundTruth:'Teacher labels',reference:'TEACHER',prediction:'Prediction',errorMap:'Error on valid cells',validOnly:'VALID ONLY',download:'Download NPZ',export:'Export panels PNG',gestureHint:'Drag to pan · wheel to zoom · views are linked · ← / → frames · Space play / pause',frameMetrics:'Current frame',support:'Support',fixedSummary:'Fixed threshold summary',overall:'All validation frames',currentScene:'Current scene',fixedCaption:'Independent masks · fixed threshold 0.50',supportNote:'Support = teacher-positive cells in the known-valid region. Classes absent from teacher labels have IoU —; their false positives are retained.',cameraViews:'Camera context',cameraHint:'Six views · click to enlarge',readingGuide:'Reading this view',close:'Close',footer:'Local validation artifact · inspect model outputs alongside evaluation coverage',all:'All classes',unknown:'Unknown / invalid',background:'Below threshold',overlap:'Multiple active masks',correct:'Correct',falsePositive:'False positive',falseNegative:'False negative',mismatch:'Class mismatch / overlap',valid:'Valid',invalid:'Invalid',hover:'Hover over a map to inspect coordinates, ground truth and all four probabilities.',loading:'Loading frame…',ready:'Ready',empty:'No frames available.',failed:'Unable to load frame',noCamera:'Image unavailable',noMetrics:'No summary supplied.',frameMean:'Mean IoU · classes present in teacher labels',dynamicMask:'Independent one-vs-rest masks; valid cells only. Display class selection does not change the four-class metric table.',dynamicArgmax:'Exclusive argmax, without a confidence threshold; valid cells only. These are argmax metrics, separate from the fixed mask summary.',probabilityNote:'Probability view uses the selected class. The metric table still evaluates independent masks at the current threshold.',maskNote:'Independent masks may overlap. All classes: color = maximum over active masks; diagonal highlights = two or more active classes. Predictions cover the full grid.',argmaxNote:'Argmax selects exactly one of four classes per cell; the threshold is not applied. The metric table uses exclusive argmax.',probNote:'Probability of the selected class on the full grid. Error: signed probability minus binary ground truth, evaluated only on valid cells.',guide:'Reference labels are teacher-generated, not independent human annotations. Validation was used for checkpoint selection. Metrics use known-valid cells only. Predictions contain four independent probabilities; unknown teacher regions are gray. The prediction view shows unknown regions by default; uncheck the control to shade them. Native arrays remain [X,Y]. Display uses screen x = X, y = height−1−Y: +Y forward/up and +X right.',checkpoint:'Checkpoint',epoch:'epoch',frames:'frames',scenes:'scenes',previous:'Previous frame',next:'Next frame',low:'Low',high:'High',under:'Underestimate',over:'Overestimate',argmax:'Argmax',mask:'Masks',probability:'Probability',frame:'Frame',time:'Time',coverage:'valid coverage',exportError:'PNG export failed',loadTimeout:'Local data script timed out',badPayload:'Invalid frame payload',noPayload:'Frame script did not register its payload'},
+ zh: {title:'验证集交互查看器',offline:'离线 · 本地数据',scene:'场景',navigation:'帧导航',timeline:'时间轴',speed:'播放速度',play:'播放',pause:'暂停',classLabel:'语义类别',modeLabel:'预测显示模式',maskMode:'独立阈值掩码',argmaxMode:'最大概率 · 互斥类别',probMode:'概率 · 单个类别',thresholdLabel:'阈值',maskUnknown:'显示未知区域预测',reset:'重置视图',groundTruth:'教师标签',reference:'教师提供',prediction:'预测',errorMap:'有效区域误差',validOnly:'仅有效区域',download:'下载 NPZ',export:'导出三面板 PNG',gestureHint:'拖动平移 · 滚轮缩放 · 三图联动 · ← / → 切帧 · 空格播放 / 暂停',frameMetrics:'当前帧指标',support:'支持数',fixedSummary:'固定阈值汇总',overall:'验证集全部帧',currentScene:'当前场景',fixedCaption:'独立掩码 · 固定阈值 0.50',supportNote:'支持数为已知有效区域内教师标签的正例数。教师标签中缺失类别的 IoU 显示为 —，其假阳性计数仍保留。',cameraViews:'相机背景',cameraHint:'六路视角 · 点击放大',readingGuide:'阅读说明',close:'关闭',footer:'本地验证结果 · 同时检查模型输出与评估覆盖范围',all:'全部类别',unknown:'未知 / 无效',background:'低于阈值',overlap:'多个掩码重叠',correct:'正确',falsePositive:'假阳性',falseNegative:'假阴性',mismatch:'类别错误 / 重叠',valid:'有效',invalid:'无效',hover:'将鼠标移到地图上，查看坐标、真值和全部四类概率。',loading:'正在加载帧…',ready:'已就绪',empty:'没有可用帧。',failed:'帧加载失败',noCamera:'图像不可用',noMetrics:'未提供汇总指标。',frameMean:'平均 IoU · 仅教师标签中存在的类别',dynamicMask:'四类分别按独立二分类计算，仅使用有效栅格。显示类别选择不会改变四类指标表。',dynamicArgmax:'无置信度阈值的互斥最大值分类，仅使用有效栅格。这是互斥分类指标，与下方固定阈值掩码汇总分别展示。',probabilityNote:'概率图显示所选类别。指标表仍使用当前阈值计算四类独立掩码。',maskNote:'独立掩码可能重叠。全部类别时，以超过阈值的最大概率类别着色；斜纹高亮代表至少两类同时激活。预测覆盖整个栅格。',argmaxNote:'每格选取四类中概率最大的一个类别，不应用阈值。当前帧指标采用互斥最大值分类口径。',probNote:'显示所选类别在整个栅格上的概率。误差为概率减去二值真值，仅在有效区域显示。',guide:'参考标注由教师模型生成，并非独立人工真值。验证集曾用于选择检查点。所有指标仅在已知且有效的栅格计算。预测包含四个独立概率，教师未知区域显示为灰色；预测默认完整展示未知区域，取消勾选后才覆盖这些区域。原数组仍为 [X,Y]；屏幕 x = X、y = 高度−1−Y，+Y 车头向上、+X 向右。',checkpoint:'检查点',epoch:'轮次',frames:'帧',scenes:'场景',previous:'上一帧',next:'下一帧',low:'低',high:'高',under:'低估',over:'高估',argmax:'互斥最大值',mask:'独立掩码',probability:'概率',frame:'帧',time:'时间',coverage:'有效覆盖率',exportError:'PNG 导出失败',loadTimeout:'本地数据脚本加载超时',badPayload:'帧数据无效',noPayload:'帧脚本没有注册对应数据'}
+};
+let manifest = null;
+let initError = null;
+try { manifest = JSON.parse($('bev-manifest').textContent); } catch (e) { initError = e; }
+const state = {ready:false, scene:'', frameIndex:0, sampleToken:null, className:'all', threshold:0.5, mode:'mask', playing:false, error:null, language:'en', loading:false, zoom:1, panX:0, panY:0};
+const t = key => text[state.language][key] || text.en[key] || key;
+const classes = manifest && Array.isArray(manifest.classes) ? manifest.classes : [];
+const frames = manifest && Array.isArray(manifest.frames) ? manifest.frames : [];
+const grid = manifest && manifest.grid || {};
+const NX = Number(grid.shape && grid.shape[0]) || 200, NY = Number(grid.shape && grid.shape[1]) || 200, CELLS = NX * NY;
+const bounds = grid.bounds || [-50,50,-50,50];
+const className = c => state.language === 'zh' ? c.zh || c.name : c.name;
+const color = c => Array.isArray(c.color) ? c.color : [160,170,185];
+const cssColor = c => 'rgb(' + color(c).join(',') + ')';
+const escapeHTML = value => String(value == null ? '' : value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const canvases = [$('gtCanvas'),$('predCanvas'),$('errorCanvas')];
+const layers = canvases.map(() => { const c = document.createElement('canvas'); c.width = NX; c.height = NY; return c; });
+const cache = new Map(), pending = new Map();
+let current = null, requestVersion = 0, playbackVersion = 0, playTimer = null, hoverCell = null;
+let sceneFrames = [], activeFrame = null, drag = null, metricRows = null;
+window.__BEV_FRAME_STORE__ = window.__BEV_FRAME_STORE__ || {};
+const selectedClass = () => classes.find(c => c.name === state.className);
+const selectedIndex = () => classes.findIndex(c => c.name === state.className);
+const percent = x => x == null || !Number.isFinite(Number(x)) ? '—' : (Number(x)*100).toFixed(1)+'%';
+const count = x => x == null || !Number.isFinite(Number(x)) ? '—' : Number(x).toLocaleString(state.language === 'zh' ? 'zh-CN' : 'en-US');
+function setStatus(kind, message) { $('status').dataset.kind=kind; $('status').textContent=message; }
+function frameInfo() {
+ if (!activeFrame) return '';
+ const tm = Number(activeFrame.timestamp_us);
+ let date = Number.isFinite(tm) ? new Date(tm/1000).toISOString().replace('T',' ').replace('Z',' UTC') : '—';
+ return t('frame')+' '+(state.frameIndex+1)+' / '+sceneFrames.length+' · '+date+' · '+String(activeFrame.sample_token);
+}
+function statusUpdate() {
+ if(state.error) setStatus('error',t('failed')+': '+state.error);
+ else if(state.loading) setStatus('loading',t('loading')+' '+(activeFrame ? activeFrame.sample_token : ''));
+ else if(state.ready) setStatus('ready',t('ready')+' · '+frameInfo());
+ else setStatus('idle',t('empty'));
+}
+function legendItem(label, rgb) {return '<span><i class="swatch" style="background:rgb('+rgb.join(',')+')"></i>'+escapeHTML(label)+'</span>';}
+function renderLegends() {
+ let active = selectedClass() ? [selectedClass()] : classes;
+ $('gtLegend').innerHTML=active.map(c=>legendItem(className(c),color(c))).join('')+legendItem(t('unknown'),[82,90,103]);
+ if(state.mode==='probability') {
+  $('predLegend').innerHTML='<div style="width:100%">'+escapeHTML(className(selectedClass() || classes[0] || {name:''}))+' · 0 → 1<div class="prob-scale"></div></div>';
+  $('errorLegend').innerHTML=legendItem(t('under'),[97,163,248])+legendItem('0',[29,44,58])+legendItem(t('over'),[250,121,129]);
+ } else {
+  $('predLegend').innerHTML=active.map(c=>legendItem(className(c),color(c))).join('')+(state.mode==='mask'?legendItem(t('overlap'),[245,184,247]):'');
+  $('errorLegend').innerHTML=legendItem(t('correct'),[43,132,105])+legendItem(t('falsePositive'),[246,112,121])+legendItem(t('falseNegative'),[97,163,248])+(state.className==='all'?legendItem(t('mismatch'),[227,164,72]):'');
+ }
+}
+function renderLanguage() {
+ document.documentElement.lang=state.language;
+ document.querySelectorAll('[data-i18n]').forEach(el=>el.textContent=t(el.dataset.i18n));
+ $('languageToggle').textContent=state.language==='en'?'中文':'English';
+ $('languageToggle').setAttribute('aria-label',state.language==='en'?'切换为中文':'Switch to English');
+ $('chineseLink').textContent=state.language==='en'?'中文说明 ↗':'中文使用说明 ↗';
+ $('prevFrame').setAttribute('aria-label',t('previous')); $('nextFrame').setAttribute('aria-label',t('next'));
+ const old=state.className;
+ $('classSelect').innerHTML='<option value="all">'+escapeHTML(t('all'))+'</option>'+classes.map(c=>'<option value="'+escapeHTML(c.name)+'">'+escapeHTML(className(c))+'</option>').join('');
+ $('classSelect').value=old;
+ const ck=manifest && manifest.checkpoint || {};
+ const sha=String(ck.sha256 || '');
+ $('identity').textContent=frames.length+' '+t('frames')+' · '+new Set(frames.map(f=>f.scene)).size+' '+t('scenes')+' · '+t('checkpoint')+' '+t('epoch')+' '+(ck.epoch == null?'—':ck.epoch)+(sha?' · SHA256 '+sha.slice(0,12):'');
+ $('identity').title=sha ? 'SHA256 '+sha : '';
+ $('readingGuide').textContent=t('guide');
+ const limitations=manifest && manifest.limitations && (manifest.limitations[state.language] || manifest.limitations.en) || [];
+ $('limitations').innerHTML=limitations.map(s=>'<li>'+escapeHTML(s)+'</li>').join('');
+ updateControls(); renderLegends(); renderSummary(); if(metricRows)renderDynamicTable(); updateHover(); statusUpdate();
+ if(activeFrame)renderCameras(activeFrame);
+}
+function updateControls() {
+ $('sceneSelect').value=state.scene; $('frameSlider').value=String(state.frameIndex);
+ $('frameCounter').textContent=sceneFrames.length ? (state.frameIndex+1)+' / '+sceneFrames.length : '0 / 0';
+ $('prevFrame').disabled=state.frameIndex<=0; $('nextFrame').disabled=state.frameIndex>=sceneFrames.length-1;
+ $('playPause').textContent=t(state.playing?'pause':'play'); $('playPause').disabled=sceneFrames.length<2;
+ $('classSelect').value=state.className; $('modeSelect').value=state.mode;
+ $('threshold').value=String(state.threshold); $('thresholdValue').textContent=state.threshold.toFixed(2);
+ $('threshold').disabled=state.mode==='argmax';
+ $('modeNote').textContent=t(state.mode==='argmax'?'argmaxNote':state.mode==='probability'?'probNote':'maskNote');
+ $('predTag').textContent=state.mode==='mask'?t('mask').toUpperCase():state.mode==='argmax'?t('argmax').toUpperCase():t('probability').toUpperCase();
+ $('exportPng').disabled=!state.ready;
+}
+function decodeBytes(encoded, length, field) {
+ if(typeof encoded!=='string')throw new Error(t('badPayload')+': '+field);
+ const raw=atob(encoded); if(raw.length!==length)throw new Error(t('badPayload')+': '+field+' length '+raw.length+' (expected '+length+')');
+ const bytes=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);return bytes;
+}
+function decodePayload(payload, token) {
+ if(!payload || payload.sample_token!==token)throw new Error(t('badPayload')+': sample_token');
+ const bytes=decodeBytes(payload.probabilities_b64,classes.length*CELLS*4,'probabilities_b64');
+ const view=new DataView(bytes.buffer), probabilities=new Float32Array(classes.length*CELLS);
+ for(let i=0;i<probabilities.length;i++){const v=view.getFloat32(i*4,true);if(!Number.isFinite(v)||v<0||v>1)throw new Error(t('badPayload')+': probability outside [0,1]');probabilities[i]=v;}
+ const labels=decodeBytes(payload.labels_b64,CELLS,'labels_b64'), valid=decodeBytes(payload.valid_b64,CELLS,'valid_b64');
+ for(let i=0;i<CELLS;i++){if(valid[i]!==0&&valid[i]!==1)throw new Error(t('badPayload')+': valid must be 0/1');if(labels[i]!==0&&!classes.some(c=>c.id===labels[i]))throw new Error(t('badPayload')+': unknown label ID');}
+ return {sample_token:token,probabilities,labels,valid,npz:payload.npz};
+}
+function putCache(token, data) {
+ cache.delete(token);cache.set(token,data);
+ while(cache.size>6){const oldest=[...cache.keys()].find(key=>key!==state.sampleToken);cache.delete(oldest);delete window.__BEV_FRAME_STORE__[oldest];}
+}
+function loadFrame(frame) {
+ const token=frame.sample_token;
+ if(cache.has(token)){const data=cache.get(token);cache.delete(token);cache.set(token,data);return Promise.resolve(data);}
+ if(pending.has(token))return pending.get(token);
+ const task=new Promise((resolve,reject)=>{
+  let script=null, timer=null, settled=false;
+  const finish=(err)=>{
+   if(settled)return;settled=true;clearTimeout(timer);if(script)script.remove();
+   if(err){delete window.__BEV_FRAME_STORE__[token];reject(err);return;}
+   try{const data=decodePayload(window.__BEV_FRAME_STORE__[token],token);delete window.__BEV_FRAME_STORE__[token];putCache(token,data);resolve(data);}catch(e){delete window.__BEV_FRAME_STORE__[token];reject(e);}
+  };
+  if(window.__BEV_FRAME_STORE__[token]){finish();return;}
+  if(!frame.payload){finish(new Error('Missing payload path'));return;}
+  script=document.createElement('script');script.async=true;script.src=frame.payload;
+  script.onload=()=>window.__BEV_FRAME_STORE__[token]?finish():finish(new Error(t('noPayload')));
+  script.onerror=()=>finish(new Error(String(frame.payload)));
+  timer=setTimeout(()=>finish(new Error(t('loadTimeout'))),20000);document.head.appendChild(script);
+ });
+ pending.set(token,task);task.finally(()=>pending.delete(token)).catch(()=>{});return task;
+}
+async function selectFrame(index) {
+ if(!sceneFrames.length)return false;
+ const numeric=Number(index);if(!Number.isFinite(numeric))return false;
+ index=Math.max(0,Math.min(sceneFrames.length-1,Math.trunc(numeric)));
+ const version=++requestVersion;state.frameIndex=index;activeFrame=sceneFrames[index];state.sampleToken=activeFrame.sample_token;
+ state.ready=false;state.loading=true;state.error=null;current=null;metricRows=null;hoverCell=null;
+ $('npzLink').hidden=true;updateControls();renderDynamicTable();updateHover();renderCameras(activeFrame);renderLayers();statusUpdate();
+ try{
+  const data=await loadFrame(activeFrame);if(version!==requestVersion)return false;
+  current=data;state.ready=true;state.loading=false;state.error=null;
+  $('npzLink').hidden=!data.npz;$('npzLink').href=data.npz||'#';
+  updateControls();renderLayers();calculateMetrics();statusUpdate();return true;
+ }catch(e){if(version!==requestVersion)return false;state.loading=false;state.ready=false;state.error=e.message||String(e);stopPlayback();updateControls();statusUpdate();return false;}
+}
+async function selectScene(name) {
+ if(!frames.some(f=>f.scene===name))return false;
+ stopPlayback();state.scene=name;sceneFrames=frames.filter(f=>f.scene===name).sort((a,b)=>(Number(a.index_in_scene)||0)-(Number(b.index_in_scene)||0));
+ $('frameSlider').max=String(Math.max(0,sceneFrames.length-1));renderSummary();return selectFrame(0);
+}
+function setClass(name) {
+ if(name!=='all'&&!classes.some(c=>c.name===name))return false;
+ if(name==='all'&&state.mode==='probability')state.mode='mask';state.className=name;
+ updateControls();renderLegends();renderLayers();renderDynamicTable();renderSummary();updateHover();return true;
+}
+function setThreshold(value) {
+ value=Number(value);if(!Number.isFinite(value))return false;
+ state.threshold=Math.round(Math.max(0,Math.min(1,value))*100)/100;updateControls();renderLayers();calculateMetrics();updateHover();return true;
+}
+function setMode(mode) {
+ if(!['mask','argmax','probability'].includes(mode))return false;
+ state.mode=mode;if(mode==='probability'&&state.className==='all'&&classes.length)state.className=classes[0].name;
+ updateControls();renderLegends();renderLayers();calculateMetrics();return true;
+}
+function stopPlayback(){state.playing=false;playbackVersion++;clearTimeout(playTimer);playTimer=null;updateControls();}
+function startPlayback(){
+ if(sceneFrames.length<2||state.playing)return;
+ state.playing=true;const version=++playbackVersion;updateControls();
+ const tick=async()=>{
+  if(!state.playing||version!==playbackVersion)return;
+  const start=performance.now();const ok=await selectFrame((state.frameIndex+1)%sceneFrames.length);
+  if(!ok||!state.playing||version!==playbackVersion)return;
+  playTimer=setTimeout(tick,Math.max(0,1000/Number($('playSpeed').value)-(performance.now()-start)));
+ };
+ playTimer=setTimeout(tick,1000/Number($('playSpeed').value));
+}
+function togglePlayback(){if(state.playing)stopPlayback();else startPlayback();}
+function resetView(){state.zoom=1;state.panX=0;state.panY=0;drawAll();}
+function heat(p){const stops=[[16,25,37],[53,92,136],[66,185,195],[255,235,151]];const a=Math.max(0,Math.min(1,p))*3;const k=Math.min(2,Math.floor(a));return stops[k].map((v,i)=>Math.round(v+(stops[k+1][i]-v)*(a-k)));}
+function blend(a,b,v){return a.map((x,i)=>Math.round(x+(b[i]-x)*v));}
+function renderLayers(){
+ const imgs=layers.map(c=>c.getContext('2d').createImageData(NX,NY));
+ const dark=[16,25,37], unknown=[82,90,103], muted=[43,52,66];const ci=selectedIndex();const idMap=new Map(classes.map((c,i)=>[c.id,i]));
+ for(let x=0;x<NX;x++)for(let y=0;y<NY;y++){
+  const i=x*NY+y, pixel=((NY-1-y)*NX+x)*4;
+  let gt=dark,pred=dark,err=dark;
+  if(current){
+   const label=current.labels[i],valid=!!current.valid[i], gi=idMap.has(label)?idMap.get(label):-1;
+   gt=!valid||gi<0?unknown:(ci<0||ci===gi?color(classes[gi]):muted);
+   let best=-1,bestProb=-Infinity,bits=0,activeCount=0;
+   for(let k=0;k<classes.length;k++){const p=current.probabilities[k*CELLS+i];if(p>bestProb){bestProb=p;best=k;}if(p>=state.threshold){bits|=1<<k;activeCount++;}}
+   if(state.mode==='probability'){
+    const p=current.probabilities[Math.max(0,ci)*CELLS+i];pred=heat(p);
+    if(valid){const delta=p-(gi===ci?1:0);err=blend([29,44,58],delta<0?[97,163,248]:[250,121,129],Math.abs(delta));}
+   }else if(state.mode==='argmax'){
+    pred=ci<0||ci===best?color(classes[best]):dark;
+    if(valid){if(ci>=0){const truth=gi===ci,positive=best===ci;err=truth===positive?[43,132,105]:positive?[246,112,121]:[97,163,248];}else err=best===gi?[43,132,105]:[227,164,72];}
+   }else{
+    if(ci>=0)pred=bits&(1<<ci)?color(classes[ci]):dark;
+    else if(activeCount){pred=color(classes[best]);if(activeCount>1&&(x+y)%6<2)pred=blend(pred,[255,220,255],.72);}
+    if(valid){if(ci>=0){const truth=gi===ci,positive=!!(bits&(1<<ci));err=truth===positive?[43,132,105]:positive?[246,112,121]:[97,163,248];}else{const gtBits=gi>=0?1<<gi:0;err=bits===gtBits?[43,132,105]:!bits?[97,163,248]:[227,164,72];if(gi<0&&bits)err=[246,112,121];}}
+   }
+   if(!$('showUnknown').checked&&!valid)pred=unknown;
+  }
+  [gt,pred,err].forEach((rgb,k)=>{imgs[k].data[pixel]=rgb[0];imgs[k].data[pixel+1]=rgb[1];imgs[k].data[pixel+2]=rgb[2];imgs[k].data[pixel+3]=255;});
+ }
+ imgs.forEach((im,k)=>layers[k].getContext('2d').putImageData(im,0,0));drawAll();
+}
+function layout(canvas){const rect=canvas.getBoundingClientRect();const w=rect.width,h=rect.height;const scale=Math.min(w/NX,h/NY)*state.zoom;return {w,h,scale,left:(w-NX*scale)/2+state.panX*scale,top:(h-NY*scale)/2+state.panY*scale};}
+function drawAll(){canvases.forEach((canvas,k)=>drawCanvas(canvas,k));}
+function drawCanvas(canvas,k){
+ const l=layout(canvas),dpr=window.devicePixelRatio||1;if(!l.w||!l.h)return;
+ const w=Math.round(l.w*dpr),h=Math.round(l.h*dpr);if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
+ const ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.fillStyle='#0d1520';ctx.fillRect(0,0,l.w,l.h);ctx.imageSmoothingEnabled=false;
+ ctx.drawImage(layers[k],l.left,l.top,NX*l.scale,NY*l.scale);
+ ctx.save();ctx.beginPath();ctx.rect(l.left,l.top,NX*l.scale,NY*l.scale);ctx.clip();
+ ctx.strokeStyle='#d3e8ff24';ctx.lineWidth=1;ctx.setLineDash([3,5]);
+ const dx=(bounds[1]-bounds[0])/NX,dy=(bounds[3]-bounds[2])/NY;
+ for(let meters=Math.ceil(bounds[0]/10)*10;meters<=bounds[1];meters+=10){const sx=(meters-bounds[0])/dx*l.scale+l.left;ctx.beginPath();ctx.moveTo(sx,l.top);ctx.lineTo(sx,l.top+NY*l.scale);ctx.stroke();}
+ for(let meters=Math.ceil(bounds[2]/10)*10;meters<=bounds[3];meters+=10){const sy=(NY-(meters-bounds[2])/dy)*l.scale+l.top;ctx.beginPath();ctx.moveTo(l.left,sy);ctx.lineTo(l.left+NX*l.scale,sy);ctx.stroke();}
+ ctx.setLineDash([]);const ox=l.left+(0-bounds[0])/dx*l.scale,oy=l.top+(NY-(0-bounds[2])/dy)*l.scale;
+ ctx.strokeStyle='#f0f7ff';ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(ox,oy-5);ctx.lineTo(ox+4,oy+4);ctx.lineTo(ox-4,oy+4);ctx.closePath();ctx.stroke();
+ if(hoverCell){const hx=l.left+(hoverCell.x+.5)*l.scale,hy=l.top+(NY-1-hoverCell.y+.5)*l.scale;ctx.strokeStyle='#ffffffcc';ctx.lineWidth=1;ctx.setLineDash([4,3]);ctx.beginPath();ctx.moveTo(hx,l.top);ctx.lineTo(hx,l.top+NY*l.scale);ctx.moveTo(l.left,hy);ctx.lineTo(l.left+NX*l.scale,hy);ctx.stroke();}
+ ctx.restore();
+ ctx.fillStyle='#0d1520bd';ctx.fillRect(8,l.h-25,110,18);ctx.font='10px ui-monospace,monospace';ctx.fillStyle='#c3d3e7';ctx.fillText('10 m grid · '+state.zoom.toFixed(1)+'×',13,l.h-12);
+}
+function cellFromEvent(canvas,e){const r=canvas.getBoundingClientRect(),l=layout(canvas);const sy=Math.floor((e.clientY-r.top-l.top)/l.scale),sx=Math.floor((e.clientX-r.left-l.left)/l.scale);const x=sx,y=NY-1-sy;return x>=0&&x<NX&&y>=0&&y<NY?{x,y}:null;}
+function updateHover(){
+ if(!current||!hoverCell){$('hoverInfo').textContent=t('hover');return;}
+ const {x,y}=hoverCell,i=x*NY+y,c=classes.find(c=>c.id===current.labels[i]);
+ const xm=bounds[0]+(x+.5)*(bounds[1]-bounds[0])/NX,ym=bounds[2]+(y+.5)*(bounds[3]-bounds[2])/NY;
+ $('hoverInfo').innerHTML='<span class="mono">[X,Y] = ['+x+', '+y+'] · ('+xm.toFixed(2)+', '+ym.toFixed(2)+') m</span> · '+escapeHTML(t('groundTruth'))+': '+escapeHTML(c?className(c):t('unknown'))+' · '+escapeHTML(current.valid[i]?t('valid'):t('invalid'))+'<div class="hover-probs">'+classes.map((cls,k)=>'<span style="color:'+cssColor(cls)+'">'+escapeHTML(className(cls))+': <b class="mono">'+current.probabilities[k*CELLS+i].toFixed(4)+'</b></span>').join('')+'</div>';
+}
+function calculateMetrics(){
+ if(!current){metricRows=null;renderDynamicTable();return;}
+ const rows=classes.map(c=>({id:c.id,name:c.name,tp:0,fp:0,fn:0,support:0,union:0,iou:null}));let validCount=0;
+ for(let i=0;i<CELLS;i++)if(current.valid[i]){
+  validCount++;let best=0;if(state.mode==='argmax')for(let k=1;k<classes.length;k++)if(current.probabilities[k*CELLS+i]>current.probabilities[best*CELLS+i])best=k;
+  rows.forEach((r,k)=>{const truth=current.labels[i]===r.id,pred=state.mode==='argmax'?k===best:current.probabilities[k*CELLS+i]>=state.threshold;if(truth)r.support++;if(pred&&truth)r.tp++;else if(pred)r.fp++;else if(truth)r.fn++;});
+ }
+ rows.forEach(r=>{r.union=r.tp+r.fp+r.fn;r.iou=r.support?r.tp/r.union:null;});metricRows={rows,validCount};renderDynamicTable();
+}
+function metricTable(rows){return classes.map((c,k)=>{const row=rows[k]||{};return '<tr'+(state.className===c.name?' class="active"':'')+'><td><i class="swatch" style="background:'+cssColor(c)+'"></i>'+escapeHTML(className(c))+'</td><td>'+percent(row.iou)+'</td><td>'+count(row.support)+'</td></tr>';}).join('');}
+function renderDynamicTable(){
+ const rows=metricRows?metricRows.rows:classes.map(()=>({}));$('dynamicMetrics').innerHTML=metricTable(rows);
+ const present=rows.filter(r=>r.iou!=null);$('dynamicMiou').textContent=present.length?percent(present.reduce((s,r)=>s+r.iou,0)/present.length):'—';
+ $('dynamicMode').textContent=state.mode==='argmax'?t('argmax'):t('mask')+' @ '+state.threshold.toFixed(2);
+ $('dynamicCaption').textContent=t('frameMean')+(metricRows?' · '+t('coverage')+' '+percent(metricRows.validCount/CELLS):'');
+ $('dynamicNote').textContent=t(state.mode==='argmax'?'dynamicArgmax':state.mode==='probability'?'probabilityNote':'dynamicMask');
+}
+function summaryRows(summary){
+ if(!summary)return classes.map(()=>({}));
+ let source=summary.per_class||summary.classes||summary.class_metrics||summary.classwise||summary.perClass||{};
+ return classes.map((c,k)=>{
+  let row=Array.isArray(source)?source.find(x=>x && (x.id===c.id||x.name===c.name||x.class_name===c.name))||source[k]:source[c.name]||source[c.id]||{};
+  if(typeof row==='number')row={iou:row};
+  const extract=(obj)=>Array.isArray(obj)?obj[k]:obj&&typeof obj==='object'?(obj[c.name]??obj[c.id]):null;
+  let iou=row.iou??row.IoU??row.jaccard??extract(summary.iou)??extract(summary.ious);
+  const support=row.support??row.gt_support??row.target_support??row.gt_positive??row.gt_count??extract(summary.support)??extract(summary.supports);
+  const union=row.union??((row.tp!=null&&row.fp!=null&&row.fn!=null)?row.tp+row.fp+row.fn:null);
+  if(iou==null&&union)iou=row.tp/union;if(union===0||Number(support)===0)iou=null;
+  return {iou,support};
+ });
+}
+function renderSummary(){
+ const summary=manifest&&($('summaryScope').value==='scene'?(manifest.per_scene||{})[state.scene]:manifest.summary);
+ const rows=summaryRows(summary);$('fixedMetrics').innerHTML=metricTable(rows);
+ const present=rows.filter(r=>r.iou!=null&&Number.isFinite(Number(r.iou)));
+ const supplied=summary&&(summary.macro_iou??summary.miou??summary.mIoU??summary.mean_iou??summary.meanIoU);
+ $('fixedMiou').textContent=supplied!=null?percent(supplied):present.length?percent(present.reduce((s,r)=>s+Number(r.iou),0)/present.length):'—';
+}
+function renderCameras(frame){
+ const cameras=Array.isArray(frame.cameras)?frame.cameras:[];const gridEl=$('cameraGrid');gridEl.replaceChildren();
+ const channels=['CAM_FRONT_LEFT','CAM_FRONT','CAM_FRONT_RIGHT','CAM_BACK_LEFT','CAM_BACK','CAM_BACK_RIGHT'];
+ const ordered=cameras.slice().sort((a,b)=>{const ia=channels.indexOf(a.name),ib=channels.indexOf(b.name);return(ia<0?99:ia)-(ib<0?99:ib);});
+ for(let i=0;i<Math.max(6,ordered.length);i++){
+  const camera=ordered[i];const button=document.createElement('button');button.type='button';button.className='camera-tile';
+  const name=document.createElement('div');name.className='camera-name';name.textContent=camera?camera.name:channels[i]||'—';
+  if(camera&&camera.path){const image=document.createElement('img');image.alt=camera.name;image.src=camera.path;image.loading='lazy';image.onerror=()=>{const p=document.createElement('div');p.className='camera-placeholder';p.textContent=t('noCamera');image.replaceWith(p);};button.append(image);button.onclick=()=>openCamera(camera,button);}else{const p=document.createElement('div');p.className='camera-placeholder';p.textContent=t('noCamera');button.append(p);button.disabled=true;}
+  button.append(name);gridEl.append(button);
+ }
+}
+let modalReturnFocus=null;
+function openCamera(camera,button){modalReturnFocus=button;$('modalImage').src=camera.path;$('modalImage').alt=camera.name;$('modalCaption').textContent=camera.name+' · '+state.sampleToken;$('cameraModal').hidden=false;$('closeModal').focus();}
+function closeCamera(){$('cameraModal').hidden=true;$('modalImage').removeAttribute('src');if(modalReturnFocus&&modalReturnFocus.isConnected)modalReturnFocus.focus();}
+function exportPng(){
+ if(!state.ready)return;
+ try{
+  const size=700,padding=25,top=85,bottom=85;const out=document.createElement('canvas');out.width=3*size+4*padding;out.height=size+top+bottom;
+  const ctx=out.getContext('2d');ctx.fillStyle='#0c121c';ctx.fillRect(0,0,out.width,out.height);ctx.fillStyle='#e5edf8';ctx.font='bold 23px sans-serif';ctx.fillText('BEVFusion · '+t('title'),padding,32);ctx.font='13px monospace';ctx.fillStyle='#9baec5';ctx.fillText(state.scene+' · '+state.sampleToken,padding,57);
+  const titles=[t('groundTruth'),t('prediction')+' · '+t(state.mode==='mask'?'mask':state.mode==='argmax'?'argmax':'probability'),t('errorMap')];
+  canvases.forEach((c,k)=>{const x=padding+k*(size+padding);ctx.drawImage(c,x,top,size,size);ctx.fillStyle='#e5edf8';ctx.font='bold 17px sans-serif';ctx.fillText(titles[k],x,top+size+27);});
+  ctx.font='13px sans-serif';ctx.fillStyle='#9baec5';ctx.fillText((state.className==='all'?t('all'):className(selectedClass()))+' · '+(state.mode==='argmax'?t('argmaxNote'):t('thresholdLabel')+' '+state.threshold.toFixed(2))+' · +Y ↑ (front) / +X →',padding,top+size+54);
+  out.toBlob(blob=>{if(!blob){setStatus('error',t('exportError'));return;}const url=URL.createObjectURL(blob),link=document.createElement('a');link.download='bev_'+state.sampleToken+'_'+state.mode+'.png';link.href=url;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);},'image/png');
+ }catch(e){setStatus('error',t('exportError')+': '+e.message);}
+}
+$('sceneSelect').addEventListener('change',e=>selectScene(e.target.value));
+$('frameSlider').addEventListener('input',e=>{stopPlayback();selectFrame(Number(e.target.value));});
+$('prevFrame').addEventListener('click',()=>{stopPlayback();selectFrame(state.frameIndex-1);});
+$('nextFrame').addEventListener('click',()=>{stopPlayback();selectFrame(state.frameIndex+1);});
+$('playPause').addEventListener('click',togglePlayback);
+$('classSelect').addEventListener('change',e=>setClass(e.target.value));
+$('threshold').addEventListener('input',e=>setThreshold(e.target.value));
+$('modeSelect').addEventListener('change',e=>setMode(e.target.value));
+$('showUnknown').addEventListener('change',renderLayers);
+$('resetView').addEventListener('click',resetView);
+$('summaryScope').addEventListener('change',renderSummary);
+$('exportPng').addEventListener('click',exportPng);
+$('languageToggle').addEventListener('click',()=>{state.language=state.language==='en'?'zh':'en';renderLanguage();});
+$('closeModal').addEventListener('click',closeCamera);
+$('cameraModal').addEventListener('click',e=>{if(e.target===$('cameraModal'))closeCamera();});
+document.addEventListener('keydown',e=>{
+ if(!$('cameraModal').hidden){if(e.key==='Escape'){e.preventDefault();closeCamera();}if(e.key==='Tab'){e.preventDefault();$('closeModal').focus();}return;}
+ if(e.target.closest('input,select,textarea,[contenteditable="true"]'))return;
+ if(e.key==='ArrowLeft'){e.preventDefault();stopPlayback();selectFrame(state.frameIndex-1);}else if(e.key==='ArrowRight'){e.preventDefault();stopPlayback();selectFrame(state.frameIndex+1);}else if(e.code==='Space'&&e.target.tagName!=='BUTTON'&&e.target.tagName!=='A'){e.preventDefault();togglePlayback();}
+});
+canvases.forEach(canvas=>{
+ canvas.addEventListener('pointerdown',e=>{if(e.button!==0)return;const l=layout(canvas);drag={canvas,id:e.pointerId,x:e.clientX,y:e.clientY,px:state.panX,py:state.panY,scale:l.scale};canvas.setPointerCapture(e.pointerId);});
+ canvas.addEventListener('pointermove',e=>{if(drag&&drag.canvas===canvas){state.panX=drag.px+(e.clientX-drag.x)/drag.scale;state.panY=drag.py+(e.clientY-drag.y)/drag.scale;}hoverCell=cellFromEvent(canvas,e);drawAll();updateHover();});
+ canvas.addEventListener('pointerup',()=>{drag=null;});canvas.addEventListener('pointercancel',()=>{drag=null;});
+ canvas.addEventListener('pointerleave',()=>{if(!drag){hoverCell=null;drawAll();updateHover();}});
+ canvas.addEventListener('wheel',e=>{
+  e.preventDefault();const r=canvas.getBoundingClientRect(),before=layout(canvas),px=e.clientX-r.left,py=e.clientY-r.top;
+  const sx=(px-before.left)/before.scale,sy=(py-before.top)/before.scale;state.zoom=Math.max(1,Math.min(24,state.zoom*Math.exp(-e.deltaY*.0015)));
+  const after=layout(canvas);state.panX+=(px-(after.left+sx*after.scale))/after.scale;state.panY+=(py-(after.top+sy*after.scale))/after.scale;
+  hoverCell=cellFromEvent(canvas,e);drawAll();updateHover();
+ },{passive:false});
+ canvas.addEventListener('dblclick',resetView);
+});
+window.addEventListener('resize',drawAll);
+if(typeof ResizeObserver!=='undefined'){const observer=new ResizeObserver(drawAll);canvases.forEach(c=>observer.observe(c));}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stopPlayback();});
+window.__BEV_VIEWER__={
+ getState:()=>({...state,displayAxes:{up:'+Y',right:'+X',front:'+Y'},showUnknown:$('showUnknown').checked,frameCount:sceneFrames.length,totalFrames:frames.length,cachedFrames:cache.size,pendingFrames:pending.size,validCount:metricRows?metricRows.validCount:null,metrics:metricRows?metricRows.rows.map(r=>({...r})):null}),
+ selectScene,selectFrame,setClass,setThreshold,setMode,resetView,
+ nativeCellToDisplay:(x,y)=>({x:x+.5,y:NY-1-y+.5})
+};
+const scenes=manifest&&Array.isArray(manifest.scenes)?manifest.scenes:[];
+const names=[...new Set([...scenes.map(s=>s.name),...frames.map(f=>f.scene)])];
+$('sceneSelect').innerHTML=names.map(name=>'<option value="'+escapeHTML(name)+'">'+escapeHTML(name)+' · '+frames.filter(f=>f.scene===name).length+'</option>').join('');
+renderLanguage();renderLayers();renderDynamicTable();
+if(initError){state.error='Manifest JSON: '+initError.message;statusUpdate();}
+else if(manifest.format!=='bevfusion-val-interactive-v1'){state.error='Unsupported manifest format: '+manifest.format;statusUpdate();}
+else if(classes.length!==4){state.error='Expected four semantic classes';statusUpdate();}
+else if(frames.length)selectScene(frames[0].scene);
+else{renderCameras({cameras:[]});statusUpdate();}
+})();
+</script>
+</body>
+</html>

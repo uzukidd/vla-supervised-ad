@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from math import isfinite
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
@@ -18,18 +19,21 @@ import sys
 import threading
 from urllib.parse import urlsplit,unquote,parse_qs
 from collections import defaultdict
+from zipfile import BadZipFile, ZipFile
 
 from shared.python.runtime import ROOT,ensure_environment,save_json
 from shared.python.sam3 import parse_class_file
 from tasks.flat_ground.python.project_semantics import CameraFrames
 from tasks.nuscenes_sam3.python.semantic_schema import ZH,palette_for,normalize_colors
 from tasks.nuscenes_sam3.python.instance_filter import validate_filter
+from tasks.nuscenes_sam3.python.temporal_semantics import validate_temporal
 
 
 def utcnow():return datetime.now(timezone.utc).isoformat()
 
 
 DATASET_VERSIONS=('v1.0-mini','v1.0-trainval')
+LABEL_SOURCES=('occupancy_flat_fused','elevation_fill_flat_fused')
 REQUIRED_TABLES=('scene','sample','sample_data','sensor','calibrated_sensor','ego_pose')
 
 
@@ -78,7 +82,7 @@ def dataset_scenes(dataset_dir,version='v1.0-mini'):
 def initial_config(dataset_dir,classes_file,version='v1.0-mini'):
     scenes=dataset_scenes(dataset_dir,version)
     return {'version':version,'classes':[{'name':name,'display_name':ZH.get(name,name),'prompts':' | '.join(prompts),'plane':name in ('sidewalk','road')} for name,prompts in parse_class_file(classes_file)],
-            'scenes':scenes,'defaults':{'samples':1,'start_index':0,'map_resolution':.2,'bev_resolution':.2,'bev_roi_size':100.,'max_edge':6.,'compute_grid_projection':False,'grid_projection_samples':3,'grid_projection_max_distance':80.,'occupancy_resolution':.5,'device':'cuda','point_filter':validate_filter(None)}}
+            'scenes':scenes,'defaults':{'samples':1,'start_index':0,'map_resolution':.2,'bev_resolution':.2,'bev_roi_size':100.,'max_edge':6.,'compute_polygon':False,'compute_grid_projection':False,'grid_projection_samples':3,'grid_projection_max_distance':80.,'compute_elevation_fill':False,'elevation_fill_radius':2,'elevation_fill_max_distance':80.,'occupancy_resolution':.5,'device':'cuda','point_filter':validate_filter(None),'temporal_relabel':validate_temporal(None)}}
 
 
 def validated_classes(rows):
@@ -133,6 +137,8 @@ def validated_config(raw,available):
     if abs(cells-round(cells))>1e-8 or cells*cells>16000000:
         raise ValueError('平面范围 / 分辨率必须为整数，且不能超过1600万格')
     if config['map_resolution']<.02:raise ValueError('地图分辨率最小0.02米/格')
+    config['compute_polygon']=raw.get('compute_polygon',False)
+    if not isinstance(config['compute_polygon'],bool):raise ValueError('多边形计算必须是勾选值')
     config['compute_grid_projection']=raw.get('compute_grid_projection',False)
     if not isinstance(config['compute_grid_projection'],bool):raise ValueError('栅格投影计算必须是勾选值')
     config['grid_projection_samples']=integer('grid_projection_samples',3,1)
@@ -141,9 +147,22 @@ def validated_config(raw,available):
     if isinstance(distance,bool) or not isinstance(distance,(int,float)) or not 0<float(distance)<1e8:
         raise ValueError('栅格投影最大距离必须是有限正数')
     config['grid_projection_max_distance']=float(distance)
+    config['compute_elevation_fill']=raw.get('compute_elevation_fill',False)
+    if not isinstance(config['compute_elevation_fill'],bool):raise ValueError('高程邻域填充必须是勾选值')
+    radius=integer('elevation_fill_radius',2,1)
+    if radius>64:raise ValueError('高程填充邻居半径须为1至64格的整数')
+    config['elevation_fill_radius']=radius
+    fill_distance=raw.get('elevation_fill_max_distance',80.)
+    if isinstance(fill_distance,bool) or not isinstance(fill_distance,(int,float)):
+        raise ValueError('高程填充最大投影距离必须是有限正数')
+    try:fill_distance=float(fill_distance)
+    except OverflowError:raise ValueError('高程填充最大投影距离必须是有限正数') from None
+    if not isfinite(fill_distance) or fill_distance<=0:raise ValueError('高程填充最大投影距离必须是有限正数')
+    config['elevation_fill_max_distance']=fill_distance
     config['device']=raw.get('device','cuda')
     if config['device'] not in ('cuda','cpu'):raise ValueError('device只能为cuda或cpu')
     config['point_filter']=validate_filter(raw.get('point_filter'))
+    config['temporal_relabel']=validate_temporal(raw.get('temporal_relabel'))
     estimate=total-start if count==0 else min(count,total-start)
     return config,estimate
 
@@ -152,9 +171,16 @@ def command_for(config,dataset_dir,classes_file,output):
     point_filter=validate_filter(config.get('point_filter'))
     filter_args=[argument for key in ('sor_k','sor_std','dbscan_eps','dbscan_min_samples','cluster_policy','min_cluster_size','cluster_ratio')
                  for argument in ('--'+key.replace('_','-'),str(point_filter[key]))]
+    polygon_args=['--compute-polygon'] if config.get('compute_polygon',False) else []
     projection_args=(['--compute-grid-projection','--grid-projection-samples',str(config.get('grid_projection_samples',3)),
                       '--grid-projection-max-distance',str(config.get('grid_projection_max_distance',80.))]
                      if config.get('compute_grid_projection',False) else [])
+    elevation_fill_args=(['--compute-elevation-fill','--elevation-fill-radius',str(config.get('elevation_fill_radius',2)),
+                          '--elevation-fill-max-distance',str(config.get('elevation_fill_max_distance',80.))]
+                         if config.get('compute_elevation_fill',False) else [])
+    temporal=validate_temporal(config.get('temporal_relabel'))
+    temporal_args=(['--temporal-relabel',*[argument for key in ('max_time_gap','depth_tolerance','depth_relative','pixel_radius','min_votes')
+                    for argument in ('--temporal-'+key.replace('_','-'),str(temporal[key]))]] if temporal['enabled'] else [])
     return [sys.executable,'-u','-m','tasks.nuscenes_sam3.python.scene_export',
             '--dataset-dir',str(dataset_dir),'--version',config.get('version','v1.0-mini'),'--classes-file',str(classes_file),'--split','all',
             '--scenes',*config['scenes'],'--samples',str(config['samples']),'--start-index',str(config['start_index']),
@@ -162,19 +188,21 @@ def command_for(config,dataset_dir,classes_file,output):
             '--map-resolution',str(config['map_resolution']),'--bev-resolution',str(config['bev_resolution']),
             '--bev-roi-size',str(config['bev_roi_size']),'--max-edge',str(config['max_edge']),'--occupancy-resolution',str(config['occupancy_resolution']),
             '--device',config['device'],'--output-dir',str(output),
-            '--point-filter',point_filter['algorithm'],*filter_args,*projection_args]
+            '--point-filter',point_filter['algorithm'],*filter_args,*polygon_args,*projection_args,*elevation_fill_args,*temporal_args]
 
 
 class Generator:
-    def __init__(self,dataset_dir,classes_file,output_root):
+    def __init__(self,dataset_dir,classes_file,output_root,bev_dataset_root=None):
         self.dataset_dir=Path(dataset_dir).resolve();self.classes_file=Path(classes_file).resolve()
+        self.bev_dataset_root=Path(bev_dataset_root if bev_dataset_root is not None else ROOT/'output/bev_dataset').resolve()
         versions=installed_versions(self.dataset_dir)
         if not versions:raise FileNotFoundError(f'没有可用的nuScenes元数据版本 / No supported nuScenes metadata under {self.dataset_dir}')
         bootstrap_version='v1.0-mini' if 'v1.0-mini' in versions else versions[0]
         self.output_root=Path(output_root).resolve();self.bootstrap=dict(initial_config(self.dataset_dir,self.classes_file,bootstrap_version))
         self.bootstrap['versions']=versions
         self.bootstrap['classes']=validated_classes(self.bootstrap['classes'])
-        self.bootstrap['capabilities']={'class_persistence':True,'class_display_names':True,'class_colors':True,'grid_projection':True}
+        self.bootstrap['bev_dataset_root']=str(self.bev_dataset_root)
+        self.bootstrap['capabilities']={'class_persistence':True,'class_display_names':True,'class_colors':True,'grid_projection':True,'bev_dataset_export':True,'temporal_relabel':True}
         self.token=secrets.token_urlsafe(32);self.runs={};self.lock=threading.RLock()
         self.scene_lock=threading.RLock()
         self.scene_cache={bootstrap_version:self.bootstrap['scenes']}
@@ -236,10 +264,18 @@ class Generator:
 
     def persist(self,run):save_json(Path(run['directory'])/'job.json',{key:value for key,value in run.items() if not key.startswith('_')})
 
+    def _ensure_idle(self):
+        if any(row['status'] in ('starting','running','stopping') for row in self.runs.values()):raise ValueError('已有任务运行中，请等待完成或停止后再生成')
+
+    def _schedule(self,run,command):
+        self.runs[run['id']]=run;self.persist(run)
+        worker=threading.Thread(target=self._worker,args=(run,command),daemon=True);run['_thread']=worker;worker.start()
+        return self.snapshot(run)
+
     def start(self,raw):
         config,estimate=self.validate_run(raw)
         with self.lock:
-            if any(row['status'] in ('starting','running','stopping') for row in self.runs.values()):raise ValueError('已有任务运行中，请等待完成或停止后再生成')
+            self._ensure_idle()
             identifier=datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'_'+secrets.token_hex(2)
             directory=self.output_root/identifier;directory.mkdir()
             classes=directory/'classes.txt';classes.write_text('\n'.join(f"{row['name']} = {row['prompts']}" for row in config['classes'])+'\n',encoding='utf-8')
@@ -251,9 +287,135 @@ class Generator:
                  'status':'starting','scenes':config['scenes'],'config':config,'command':shlex.join(command),
                  'progress':{'current':0,'total':estimate*6,'unit':'camera_images'},'estimated_frames':estimate,
                  'result_url':None,'exit_code':None}
-            self.runs[identifier]=run;self.persist(run)
-            worker=threading.Thread(target=self._worker,args=(run,command),daemon=True);run['_thread']=worker;worker.start()
-            return self.snapshot(run)
+            return self._schedule(run,command)
+
+    def _export_source(self,identifier):
+        if not isinstance(identifier,str) or identifier not in self.runs:
+            raise ValueError('未知的源生成任务 / Unknown source generation')
+        source=self.runs[identifier]
+        if source.get('status')!='completed' or source.get('kind') not in (None,'generation'):
+            raise ValueError('源任务必须是已完成的生成任务 / Source must be a completed generation')
+        config=source.get('config',{})
+        if not isinstance(config,dict):raise ValueError('源任务配置无效 / Invalid source configuration')
+        version=config.get('version') or source.get('version') or 'v1.0-mini'
+        output_dir=source.get('output_dir')
+        if not isinstance(output_dir,str):raise ValueError('源输出目录无效 / Invalid source output directory')
+        scene_root=Path(output_dir).resolve()/'scenes'
+        if scene_root.is_symlink():raise ValueError('源场景目录无效 / Invalid source scenes directory')
+        return source,version,scene_root
+
+    @staticmethod
+    def _export_scene(scene_root,name,label_source='occupancy_flat_fused'):
+        row={'name':name,'frames':0,'dataset_frames':None,'complete_scene':None,'available':False,'reason':''}
+        try:
+            if label_source not in LABEL_SOURCES:raise ValueError('标签来源无效 / Invalid label source')
+            directory=scene_root/name;path=directory/'manifest.json'
+            if directory.is_symlink() or path.is_symlink() or not path.is_file():
+                raise ValueError(f'源场景清单缺失 / Missing source scene manifest: {name}')
+            try:manifest=json.loads(path.read_text(encoding='utf-8'))
+            except (ValueError,OSError) as error:raise ValueError(f'源场景清单无效 / Invalid source scene manifest: {name}') from error
+            if (not isinstance(manifest,dict) or manifest.get('scene')!=name or
+                    not isinstance(manifest.get('frames'),list) or not manifest['frames']):
+                raise ValueError(f'源场景不完整 / Incomplete source scene: {name}')
+            row['frames']=len(manifest['frames'])
+            metadata=manifest.get('metadata',{})
+            if not isinstance(metadata,dict):raise ValueError(f'源场景元数据无效 / Invalid source scene metadata: {name}')
+            total=metadata.get('dataset_scene_frames')
+            complete=metadata.get('complete_scene')
+            if (total is not None and (isinstance(total,bool) or not isinstance(total,int) or total<row['frames']) or
+                    complete is not None and not isinstance(complete,bool)):
+                raise ValueError(f'源场景元数据无效 / Invalid source scene metadata: {name}')
+            row['dataset_frames']=total
+            row['complete_scene']=complete if complete is not None else row['frames']==total if total is not None else None
+            occupancy=manifest.get('occupancy_flat',{})
+            if not isinstance(occupancy,dict):raise ValueError(f'源平面占用信息无效 / Invalid source occupancy: {name}')
+            artifacts={}
+            for key,default in (('metadata_file','occupancy_flat.json'),('npz','occupancy_flat.npz')):
+                filename=occupancy.get(key,default)
+                if not isinstance(filename,str):raise ValueError(f'源平面占用路径无效 / Invalid source occupancy path: {name}')
+                artifact=directory/filename
+                if artifact.is_symlink() or not artifact.resolve().is_relative_to(directory.resolve()) or not artifact.is_file():
+                    raise ValueError(f'源平面占用文件缺失 / Missing source occupancy file: {name}')
+                artifacts[key]=artifact
+            try:
+                flat=json.loads(artifacts['metadata_file'].read_text(encoding='utf-8'))
+                if not isinstance(flat,dict):raise ValueError('Metadata must be an object')
+            except (ValueError,OSError) as error:raise ValueError(f'源平面占用元数据无效 / Invalid source occupancy metadata: {name}') from error
+            try:
+                with ZipFile(artifacts['npz']) as archive:
+                    if not {'fused_indices.npy','fused_class_ids.npy','fused_point_counts.npy'}<=set(archive.namelist()):
+                        raise ValueError(f'源场景缺少全帧融合占用 / Missing fused scene occupancy: {name}')
+            except (BadZipFile,OSError) as error:raise ValueError(f'源平面占用文件无效 / Invalid source occupancy archive: {name}') from error
+            if label_source=='elevation_fill_flat_fused':
+                map_dir=directory/'bev_map';aligned=map_dir/'elevation_fill_aligned_fused.npz'
+                if (map_dir.is_symlink() or aligned.is_symlink() or
+                        not aligned.resolve().is_relative_to(directory.resolve()) or not aligned.is_file()):
+                    raise ValueError(f'缺少补洞后融合输出，请在源生成任务启用高程补洞 / Missing post-fill fused output; enable elevation filling in source generation: {name}')
+                try:
+                    with ZipFile(aligned) as archive:
+                        required={'indices.npy','class_ids.npy','observation_count.npy','inferred_mask.npy','resolution.npy','origin.npy'}
+                        if not required<=set(archive.namelist()):
+                            raise ValueError(f'补洞后融合输出缺少稀疏数组 / Post-fill fused output is missing sparse arrays: {name}')
+                except (BadZipFile,OSError) as error:
+                    raise ValueError(f'补洞后融合输出无效 / Invalid post-fill fused archive: {name}') from error
+            row['available']=True
+        except (ValueError,OSError) as error:row['reason']=str(error)
+        return row
+
+    def exportable_scenes(self,identifier,label_source='occupancy_flat_fused'):
+        if label_source not in LABEL_SOURCES:raise ValueError('标签来源无效 / Invalid label source')
+        with self.lock:
+            source,version,scene_root=self._export_source(identifier)
+            requested=source.get('scenes',[])
+            names={name for name in requested if isinstance(name,str) and re.fullmatch(r'scene-[A-Za-z0-9_-]+',name)} if isinstance(requested,list) else set()
+            if scene_root.is_dir():
+                names.update(path.name for path in scene_root.iterdir() if path.is_dir() and re.fullmatch(r'scene-[A-Za-z0-9_-]+',path.name))
+            return {'source_run_id':identifier,'version':version,'label_source':label_source,
+                    'scenes':[self._export_scene(scene_root,name,label_source) for name in sorted(names)],
+                    'output_root':str(self.bev_dataset_root)}
+
+    def export_dataset(self,raw):
+        if not isinstance(raw,dict):raise ValueError('配置应为JSON对象 / Configuration must be an object')
+        with self.lock:
+            self._ensure_idle()
+            source_id=raw.get('source_run_id')
+            source,source_version,scene_root=self._export_source(source_id)
+            version=raw.get('version',source_version)
+            if version not in self.bootstrap['versions'] or version!=source_version:
+                raise ValueError('数据版本必须与源生成任务一致 / Dataset version must match the source generation')
+            scenes=raw.get('scenes')
+            if (not isinstance(scenes,list) or not scenes or
+                    any(not isinstance(name,str) or not re.fullmatch(r'scene-[A-Za-z0-9_-]+',name) for name in scenes) or
+                    len(set(scenes))!=len(scenes)):
+                raise ValueError('请勾选有效且不重复的源场景 / Select nonempty unique source scenes')
+            label_source=raw.get('label_source','occupancy_flat_fused')
+            if label_source not in LABEL_SOURCES:raise ValueError('标签来源无效 / Invalid label source')
+            config={'version':version,'scenes':sorted(scenes),'label_source':label_source}
+            for name,default in (('bev_resolution',.2),('bev_roi_size',100.)):
+                value=raw.get(name,default)
+                if isinstance(value,bool) or not isinstance(value,(int,float)) or not 0<value<1e8:
+                    raise ValueError(f'{name} 必须是有限正数 / Must be a finite positive number')
+                config[name]=float(value)
+            cells=config['bev_roi_size']/config['bev_resolution']
+            if not 1<=cells<=4000 or abs(cells-round(cells))>1e-8:
+                raise ValueError('平面范围 / 分辨率必须为整数，且不能超过1600万格 / Grid must have an integer side and at most 16 million cells')
+            estimate=0
+            for name in config['scenes']:
+                scene=self._export_scene(scene_root,name,label_source)
+                if not scene['available']:raise ValueError(scene['reason'])
+                estimate+=scene['frames']
+            identifier=datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'_'+secrets.token_hex(2)
+            directory=self.output_root/identifier;directory.mkdir()
+            output=self.bev_dataset_root/identifier
+            command=[sys.executable,'-u','-m','tasks.nuscenes_sam3.python.bev_dataset',
+                     '--input-dir',str(scene_root),'--output-dir',str(output),'--dataset-dir',str(self.dataset_dir),
+                     '--version',version,'--label-source',label_source,'--scenes',*config['scenes'],
+                     '--resolution',str(config['bev_resolution']),'--roi-size',str(config['bev_roi_size'])]
+            run={'id':identifier,'kind':'bev_dataset','source_run_id':source_id,'directory':str(directory),
+                 'output_dir':str(output),'created_at':utcnow(),'status':'starting','scenes':config['scenes'],
+                 'config':config,'command':shlex.join(command),'progress':{'current':0,'total':estimate,'unit':'frames'},
+                 'estimated_frames':estimate,'result_url':None,'exit_code':None}
+            return self._schedule(run,command)
 
     def _worker(self,run,command):
         directory=Path(run['directory'])
@@ -267,13 +429,16 @@ class Generator:
                 with process.stdout:
                     for line in process.stdout:
                         log.write(line)
-                        if re.search(r'^CAM_[A-Z_]+: (?:six-class|configured).*instances=',line):
+                        pattern=r'^BEV_DATASET_FRAME(?:\s|$)' if run.get('kind')=='bev_dataset' else r'^CAM_[A-Z_]+: (?:six-class|configured).*instances='
+                        if re.search(pattern,line):
                             with self.lock:run['progress']['current']=min(run['progress']['total'],run['progress']['current']+1)
                 code=process.wait()
             with self.lock:
                 cancelled=run['status']=='stopping'
                 run.update(status='stopped' if cancelled else 'completed' if code==0 else 'failed',exit_code=code,finished_at=utcnow())
-                if code==0 and (Path(run['output_dir'])/'scenes/index.html').is_file():
+                if code==0 and run.get('kind')=='bev_dataset':
+                    run['result_url']=None;run['progress']['current']=run['progress']['total']
+                elif code==0 and (Path(run['output_dir'])/'scenes/index.html').is_file():
                     run['result_url']=f"/results/{run['id']}/scenes/index.html";run['progress']['current']=run['progress']['total']
                 self.persist(run)
         except BaseException as error:
@@ -320,6 +485,10 @@ def handler_class(generator):
                     version=parse_qs(urlsplit(self.path).query).get('version',[generator.bootstrap.get('version','v1.0-mini')])[0]
                     return self.json(generator.scenes_for(version))
                 if path=='/api/state':return self.json({'runs':generator.list_runs()})
+                match=re.fullmatch(r'/api/runs/([A-Za-z0-9_-]+)/bev-scenes',path)
+                if match:
+                    label_source=parse_qs(urlsplit(self.path).query,keep_blank_values=True).get('label_source',['occupancy_flat_fused'])[0]
+                    return self.json(generator.exportable_scenes(match.group(1),label_source))
                 if path.startswith('/api/runs/'):
                     identifier=path.split('/')[-1]
                     with generator.lock:
@@ -346,6 +515,7 @@ def handler_class(generator):
                 if path=='/api/classes':return self.json(generator.save_classes(raw))
                 if path=='/api/preview':return self.json(generator.preview(raw))
                 if path=='/api/start':return self.json(generator.start(raw),201)
+                if path=='/api/export-bev-dataset':return self.json(generator.export_dataset(raw),201)
                 match=re.fullmatch(r'/api/runs/([A-Za-z0-9_-]+)/stop',path)
                 if match:return self.json(generator.stop(match.group(1)))
                 self.json({'error':'未找到接口'},404)

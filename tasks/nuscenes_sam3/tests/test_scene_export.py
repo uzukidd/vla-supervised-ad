@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from tasks.nuscenes_sam3.python.scene_export import grid_runs,runs_to_triangles,transform_points,project_camera_points,export_scenes,camera_images,parser,main
+from tasks.nuscenes_sam3.python.scene_export import grid_runs,runs_to_triangles,elevation_cells_to_triangles,transform_points,project_camera_points,export_scenes,camera_images,parser,main
 from tasks.nuscenes_sam3.python.semantic_schema import palette_for,LEGACY_NAMES
 from tasks.flat_ground.python.project_semantics import CAMERAS
 
@@ -78,6 +78,57 @@ class SceneExportTests(unittest.TestCase):
         for distance in (0,-1,float('nan'),float('inf')):
             with self.assertRaisesRegex(ValueError,'grid-projection-max-distance'):
                 export_scenes(Path('missing'),Path('unused'),Path('unused'),grid_projection_max_distance=distance)
+
+    def test_elevation_cli_defaults_validation_and_forwarding_for_saved_and_generated_input(self):
+        defaults=parser().parse_args([])
+        self.assertFalse(defaults.compute_elevation_fill)
+        self.assertEqual(defaults.elevation_fill_radius,2)
+        self.assertEqual(defaults.elevation_fill_max_distance,80.)
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            for saved_input in (True,False):
+                args=['--output-dir',str(root/str(saved_input)),'--compute-elevation-fill',
+                      '--elevation-fill-radius','4','--elevation-fill-max-distance','25']
+                if saved_input:args+=['--input-dir',str(root/'input')]
+                with patch('tasks.nuscenes_sam3.python.scene_export.ensure_environment'), \
+                     patch('tasks.nuscenes_sam3.python.scene_export.CameraFrames') as dataset, \
+                     patch('tasks.nuscenes_sam3.python.six_class.main') as generate, \
+                     patch('tasks.nuscenes_sam3.python.scene_export.export_scenes',return_value={'status':'completed'}) as export:
+                    dataset.return_value.frames.return_value=[{}]
+                    self.assertEqual(main(args),0)
+                self.assertTrue(export.call_args.kwargs['compute_elevation_fill'])
+                self.assertEqual(export.call_args.kwargs['elevation_fill_radius'],4)
+                self.assertEqual(export.call_args.kwargs['elevation_fill_max_distance'],25.)
+                self.assertEqual(generate.call_count,int(not saved_input))
+                if not saved_input:self.assertNotIn('--compute-elevation-fill',generate.call_args.args[0])
+        for radius in (0,-1,65,True,1.5):
+            with self.assertRaisesRegex(ValueError,'elevation-fill-radius'):
+                export_scenes(Path('missing'),Path('unused'),Path('unused'),elevation_fill_radius=radius)
+        for distance in (0,-1,float('nan'),float('inf'),True,'bad'):
+            with self.assertRaisesRegex(ValueError,'elevation-fill-max-distance'):
+                export_scenes(Path('missing'),Path('unused'),Path('unused'),elevation_fill_max_distance=distance)
+        with self.assertRaisesRegex(ValueError,'compute-elevation-fill'):
+            export_scenes(Path('missing'),Path('unused'),Path('unused'),compute_elevation_fill=1)
+        with patch('tasks.nuscenes_sam3.python.scene_export.ensure_environment') as environment, \
+             patch('tasks.nuscenes_sam3.python.scene_export.CameraFrames') as dataset:
+            for option,value in (('--elevation-fill-radius','0'),('--elevation-fill-radius','65'),
+                                 ('--elevation-fill-max-distance','nan'),('--elevation-fill-max-distance','0')):
+                with self.assertRaisesRegex(ValueError,option[2:]):main([option,value])
+            environment.assert_not_called();dataset.assert_not_called()
+
+    def test_elevation_cell_mesh_preserves_individual_heights_and_unknown_holes(self):
+        labels=np.array([[2,2],[0,2]],np.uint8)
+        heights=np.array([[2.,6.],[np.nan,9.]])
+        bev_to_global=np.eye(4);bev_to_global[:2,:2]=[[0,-1],[1,0]];bev_to_global[:3,3]=[10,20,0]
+        global_to_scene=np.eye(4);global_to_scene[:3,3]=[-10,-20,-3]
+        triangles=elevation_cells_to_triangles(labels,heights,2,1.,2.,bev_to_global,global_to_scene)
+        self.assertEqual(triangles.shape,(18,3))
+        np.testing.assert_array_equal(triangles.reshape(3,6,3)[:,:,2],np.array([[-1.]*6,[3.]*6,[6.]*6]))
+        np.testing.assert_allclose(triangles[:6,:2].min(0),[-1,-1])
+        np.testing.assert_allclose(triangles[:6,:2].max(0),[0,0])
+        self.assertEqual(elevation_cells_to_triangles(labels,heights,1,1.,2.,bev_to_global,global_to_scene).shape,(0,3))
+        with self.assertRaisesRegex(ValueError,'finite global heights'):
+            elevation_cells_to_triangles(np.full((2,2),2,np.uint8),heights,2,1.,2.,bev_to_global,global_to_scene)
 
     def test_run_mesh_preserves_every_cell_and_holes(self):
         labels=np.array([[1,1,0,2],[1,0,1,2],[0,1,1,0]],np.uint8)
@@ -193,6 +244,134 @@ class SceneExportTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     camera_images([camera],root,'invalid',[np.zeros((24,24),np.uint8)],names,colors,**kwargs)
 
+    def test_elevation_export_uses_flat_lattice_after_scene_motion_and_voxel_winners(self):
+        from tasks.flat_ground.python.geometry import pose_matrix,ego_yaw_frame
+        from tasks.nuscenes_sam3.python.elevation_fill import fill_bev_from_neighbor_heights
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/'source';source.mkdir()
+            tables={'sample':{},'scene':{'scene':{'token':'scene','name':'scene'}},'sample_data':{},
+                    'calibrated_sensor':{'lidar':{'sensor_token':'lidar','rotation':[1,0,0,0],'translation':[0,0,0]}},
+                    'sensor':{'lidar':{'channel':'LIDAR_TOP'}},'ego_pose':{}}
+            xyz=np.array([[.12,.16,0],[.18,.2,.03],[.19,.24,.05],
+                          [1.11,.11,0],[1.2,.12,.02],[1.22,.14,.04],
+                          [20.1,2.1,1],[-1.2,-.7,.7]],np.float32)
+            labels=np.array([2,2,1,2,4,4,1,2],np.uint8)
+            poses=[{'translation':[10.,20.,3.],'rotation':[np.sqrt(.5),0,0,np.sqrt(.5)]},
+                   {'translation':[12.,23.,4.],'rotation':[0,0,0,1]}]
+            camera_sets={}
+            for index,pose in enumerate(poses):
+                token=f'f{index}';timestamp=1000000+index*500000
+                tables['sample'][token]={'token':token,'scene_token':'scene','timestamp':timestamp}
+                tables['ego_pose'][token]=pose
+                tables['sample_data'][token]={'token':token,'sample_token':token,'is_key_frame':True,
+                    'timestamp':timestamp,'calibrated_sensor_token':'lidar','ego_pose_token':token}
+                frame=source/token;(frame/'cameras').mkdir(parents=True)
+                np.savez_compressed(frame/'points.npz',xyz=xyz,prediction=labels,camera_names=np.array(CAMERAS))
+                (frame/'point_instances.json').write_text('[]')
+                (frame/'plane_metadata.json').write_text(json.dumps({'roi_size_m':4.,'resolution_m_per_pixel':.2,'max_triangle_edge_m':3.}))
+                camera_sets[token]=[]
+                for camera in CAMERAS:
+                    (frame/'cameras'/f'{camera}_source.json').write_text(json.dumps({'sample_token':token,'camera_token':token+camera}))
+                    Image.fromarray(np.full((32,32),2,np.uint8)).save(frame/'cameras'/f'{camera}_class_ids.png')
+                    image=root/f'{token}{camera}.png';Image.new('RGB',(32,32)).save(image)
+                    camera_transform=np.eye(4);camera_transform[:3,:3]=np.diag([1,-1,-1])
+                    camera_transform[:3,3]=np.asarray(pose['translation'])+[0,0,5]
+                    camera_sets[token].append({'camera':camera,'sample_token':token,'camera_token':token+camera,
+                        'timestamp':timestamp,'image_path':image,
+                        'camera_to_global':camera_transform,'ego_pose':pose,
+                        'intrinsic':np.array([[16,0,16],[0,16,16],[0,0,1]],float)})
+            class Dataset:
+                def __init__(self,*args,**kwargs):self.tables=tables
+                def cameras(self,token):return camera_sets[token]
+            output=root/'viewer'
+            with patch('tasks.nuscenes_sam3.python.scene_export.CameraFrames',Dataset), \
+                 patch('tasks.nuscenes_sam3.python.elevation_fill.fill_bev_from_neighbor_heights',wraps=fill_bev_from_neighbor_heights) as fill:
+                export_scenes(source,output,root,bev_resolution=.2,occupancy_resolution=.5,
+                              compute_elevation_fill=True,elevation_fill_radius=1)
+                baseline=root/'baseline'
+                export_scenes(source,baseline,root,bev_resolution=.2,occupancy_resolution=.5)
+            self.assertEqual(fill.call_count,len(poses))
+            payload=self.assert_occupancy_partition(output/'scene')
+            baseline_payload=self.assert_occupancy_partition(baseline/'scene')
+            self.assertEqual(payload['occupancy_grid'],baseline_payload['occupancy_grid'])
+            self.assertEqual(payload['occupancy_flat'],baseline_payload['occupancy_flat'])
+            self.assertNotIn('elevation_fill_flat',baseline_payload['metadata']['surface_methods'])
+            self.assertIn('elevation_fill_flat',payload['metadata']['surface_methods'])
+            aligned=payload['bev_map']['aligned_elevation_fill']
+            self.assertEqual(aligned['resolution'],.5)
+            for cid in (1,2):
+                original=payload['fused_surfaces']['elevation_fill'][str(cid)]
+                flat=payload['fused_surfaces']['elevation_fill_flat'][str(cid)]
+                original_mesh=np.frombuffer(base64.b64decode(original['xyz']),'<f4').reshape(-1,6,3)
+                flat_mesh=np.frombuffer(base64.b64decode(flat['xyz']),'<f4').reshape(-1,6,3)
+                self.assertEqual(flat['count'],original['count'])
+                np.testing.assert_allclose(flat_mesh[:,:,:2],original_mesh[:,:,:2],atol=1e-6)
+                selected=np.asarray(aligned['class_ids'])==cid
+                expected_low=np.asarray(aligned['origin'])+np.asarray(aligned['indices'])[selected]*.5
+                np.testing.assert_allclose(flat_mesh[:,:,:2].min(axis=1),expected_low,atol=1e-6)
+                np.testing.assert_allclose(flat_mesh[:,:,:2].max(axis=1),expected_low+.5,atol=1e-6)
+                np.testing.assert_array_equal(flat_mesh[:,:,2],0.)
+                np.testing.assert_array_equal(transform_points(flat_mesh.reshape(-1,3),np.asarray(payload['metadata']['scene_to_global']))[:,2],0.)
+            manifest=json.loads((output/'scene/manifest.json').read_text())
+            scene_to_global=ego_yaw_frame(poses[0],0.)
+            for index,(entry,record,flat) in enumerate(zip(payload['frames'],manifest['frames'],payload['occupancy_flat']['frames'])):
+                call=fill.call_args_list[index]
+                self.assertEqual(call.args[5],.5)
+                self.assertEqual(call.kwargs['occupancy_flat'],{'resolution':.5,'origin':payload['occupancy_flat']['origin'],'record':flat})
+                np.testing.assert_allclose(call.kwargs['scene_to_global'],scene_to_global)
+                report=record['elevation_fill']
+                self.assertEqual(report['resolution_m'],.5)
+                self.assertEqual(report['resolution_m_per_pixel'],.5)
+                self.assertEqual(report['observed_cells'],flat['cell_count'])
+                with np.load(output/f'scene/f{index}.npz',allow_pickle=False) as archive, \
+                     np.load(baseline/f'scene/f{index}.npz',allow_pickle=False) as previous:
+                    for key in previous.files:np.testing.assert_array_equal(archive[key],previous[key],err_msg=key)
+                    self.assertFalse(any(key.startswith('elevation_fill') for key in previous.files))
+                    self.assertNotIn('elevation_fill_flat_labels',archive.files)
+                    self.assertTrue(all(archive[key].dtype.kind!='O' for key in archive.files))
+                    self.assertEqual(float(archive['elevation_fill_flat_plane_z_scene']),0.)
+                    self.assertEqual(record['elevation_fill_flat']['labels_array'],'elevation_fill_labels')
+                    self.assertEqual(float(archive['elevation_fill_resolution_m']),.5)
+                    np.testing.assert_array_equal(archive['xyz_lidar'],xyz)
+                    np.testing.assert_array_equal(archive['labels'],labels)
+                    np.testing.assert_array_equal(archive['filtered_labels'],labels)
+                    expected_scene=transform_points(transform_points(xyz,pose_matrix(poses[index])),np.linalg.inv(scene_to_global))
+                    np.testing.assert_allclose(archive['xyz_scene'],expected_scene,atol=1e-12)
+                    keys=archive['elevation_fill_sparse_indices'];classes=archive['elevation_fill_sparse_class_ids']
+                    inferred=archive['elevation_fill_sparse_inferred_mask'];heights=archive['elevation_fill_sparse_heights_global']
+                    observed={tuple(key):int(cid) for key,cid in zip(keys[~inferred],classes[~inferred])}
+                    self.assertEqual(observed,dict(zip(map(tuple,flat['indices']),flat['class_ids'])))
+                    self.assertEqual(len(observed),3)
+                    self.assertIn(1,observed.values())
+                    point_keys=np.floor(expected_scene[:,:2]/.5).astype(np.int64)
+                    world_points=transform_points(xyz,pose_matrix(poses[index]))
+                    for key,cid,height in zip(keys[~inferred],classes[~inferred],heights[~inferred]):
+                        support=(point_keys==key).all(axis=1)&(labels==cid)
+                        self.assertAlmostEqual(float(height),float(world_points[support,2].mean()))
+                    np.testing.assert_allclose(archive['elevation_fill_grid_origin_scene'],report['grid_origin_scene'])
+                    np.testing.assert_allclose(archive['elevation_fill_grid_origin_scene'],
+                        np.asarray(payload['occupancy_flat']['origin'])+archive['elevation_fill_grid_min_indices']*.5)
+                    low=np.asarray(report['bounds_xy_scene'][:2]);high=np.asarray(report['bounds_xy_scene'][2:])
+                    np.testing.assert_allclose(high-low,np.asarray(archive['elevation_fill_grid_shape'])[::-1]*.5)
+                    self.assertGreater(np.max(np.abs(keys[~inferred]*.5)),4.)
+                    for cid in (1,2):
+                        mesh=archive[f'elevation_fill_{cid}_triangles_scene'].reshape(-1,6,3)
+                        selected=classes==cid
+                        expected_low=np.asarray(payload['occupancy_flat']['origin'])+keys[selected]*.5
+                        np.testing.assert_allclose(mesh[:,:,:2].min(axis=1),expected_low,atol=1e-6)
+                        np.testing.assert_allclose(mesh[:,:,:2].max(axis=1),expected_low+.5,atol=1e-6)
+                        world_mesh=transform_points(mesh.reshape(-1,3),scene_to_global).reshape(-1,6,3)
+                        np.testing.assert_allclose(world_mesh[:,:,2],np.repeat(heights[selected,None],6,axis=1),atol=1e-6)
+                        saved_mesh=entry['surfaces']['elevation_fill'][str(cid)]
+                        np.testing.assert_array_equal(np.frombuffer(base64.b64decode(saved_mesh['xyz']),'<f4').reshape(-1,6,3),mesh)
+                        flat_mesh=archive[f'elevation_fill_flat_{cid}_triangles_scene'].reshape(-1,6,3)
+                        np.testing.assert_array_equal(flat_mesh[:,:,:2],mesh[:,:,:2])
+                        np.testing.assert_array_equal(flat_mesh[:,:,2],0.)
+                        flat_saved=entry['surfaces']['elevation_fill_flat'][str(cid)]
+                        np.testing.assert_array_equal(np.frombuffer(base64.b64decode(flat_saved['xyz']),'<f4').reshape(-1,6,3),flat_mesh)
+                        np.testing.assert_array_equal(transform_points(flat_mesh.reshape(-1,3),scene_to_global)[:,2],0.)
+                    self.assertGreater(np.ptp(heights),0.)
+
     def test_multiframe_multiscene_export_builds_semantic_occupancy_from_filtered_support(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);source=root/'source';source.mkdir()
@@ -231,9 +410,10 @@ class SceneExportTests(unittest.TestCase):
                 def cameras(self,token):return camera_sets[token]
             output=root/'viewer'
             with patch('tasks.nuscenes_sam3.python.scene_export.CameraFrames',Dataset), \
-                 patch('tasks.nuscenes_sam3.python.grid_projection.project_ground_cells',side_effect=AssertionError('disabled projection called')) as project:
+                 patch('tasks.nuscenes_sam3.python.grid_projection.project_ground_cells',side_effect=AssertionError('disabled projection called')) as project, \
+                 patch('tasks.nuscenes_sam3.python.elevation_fill.fill_bev_from_neighbor_heights',side_effect=AssertionError('disabled elevation fill called')) as elevation:
                 state=export_scenes(source,output,root)
-            project.assert_not_called()
+            project.assert_not_called();elevation.assert_not_called()
             self.assertEqual(state['processed_frames'],3)
             self.assertEqual(len(state['scenes']),2)
             self.assertTrue((output/'index.html').exists())
@@ -282,6 +462,7 @@ class SceneExportTests(unittest.TestCase):
                     np.testing.assert_allclose(data['xyz_scene'],xyz+[index,0,2])
                     self.assertFalse(any(key.startswith('ipm') for key in data.files))
                     self.assertFalse(any(key.startswith('grid_projection') for key in data.files))
+                    self.assertFalse(any(key.startswith('elevation_fill') for key in data.files))
                     self.assertTrue(np.isin(data['polygon_labels'],[0,1,2]).all())
                     self.assertTrue(np.isfinite(data['polygon_2_triangles_scene']).all())
             html=(output/'scene-a/viewer.html').read_text()
@@ -368,6 +549,78 @@ class SceneExportTests(unittest.TestCase):
                 self.assertEqual(int(np.count_nonzero(data['labels'])),20)
                 np.testing.assert_array_equal(data['class_ids'],[1,2])
             self.assertTrue((projected_output/'scene-a/bev_map/grid_projection_map.png').exists())
+            from tasks.nuscenes_sam3.python.elevation_fill import fill_bev_from_neighbor_heights
+            elevation_output=root/'elevation-viewer'
+            with patch('tasks.nuscenes_sam3.python.scene_export.CameraFrames',Dataset), \
+                 patch('tasks.nuscenes_sam3.python.elevation_fill.fill_bev_from_neighbor_heights',wraps=fill_bev_from_neighbor_heights) as fill:
+                elevation_state=export_scenes(source,elevation_output,root,scenes=['scene-a'],
+                    bev_resolution=1.,bev_roi_size=4.,compute_elevation_fill=True,
+                    elevation_fill_radius=1,elevation_fill_max_distance=20.,map_resolution=1.)
+            self.assertEqual(fill.call_count,2)
+            self.assertEqual(fill.call_args.kwargs['radius_cells'],1)
+            self.assertEqual(fill.call_args.kwargs['max_distance'],20.)
+            self.assertEqual(fill.call_args.args[5],.5)
+            self.assertEqual(fill.call_args.kwargs['occupancy_flat']['resolution'],.5)
+            np.testing.assert_array_equal(fill.call_args.kwargs['scene_to_global'],np.eye(4))
+            np.testing.assert_array_equal(fill.call_args_list[0].args[0],xyz+[0,0,2])
+            np.testing.assert_array_equal(fill.call_args_list[0].args[1],labels)
+            self.assertTrue(elevation_state['compute_elevation_fill'])
+            self.assertEqual(elevation_state['elevation_fill_radius'],1)
+            elevated=self.assert_occupancy_partition(elevation_output/'scene-a')
+            elevation_manifest=json.loads((elevation_output/'scene-a/manifest.json').read_text())
+            self.assertEqual(elevated['metadata']['surface_methods'],['polygon','elevation_fill','elevation_fill_flat','occupancy_flat'])
+            self.assertEqual(elevated['occupancy_flat'],payload['occupancy_flat'])
+            self.assertEqual(elevated['occupancy_grid'],payload['occupancy_grid'])
+            self.assertIn('Separate inferred',elevated['metadata']['elevation_fill_note'])
+            self.assertEqual(set(elevated['bev_map']['fused']),{'polygon','elevation_fill','elevation_fill_flat','occupancy_flat'})
+            for index,(entry,record) in enumerate(zip(elevated['frames'],elevation_manifest['frames'])):
+                expected=np.eye(4)
+                expected[:2,3]=np.asarray(record['elevation_fill']['grid_origin_scene'])+np.asarray(record['elevation_fill']['grid_shape'])[::-1]*.5/2
+                np.testing.assert_array_equal(record['elevation_fill_to_global'],expected)
+                self.assertEqual(record['elevation_fill']['radius_cells'],1)
+                self.assertEqual(record['elevation_fill']['resolution_m'],.5)
+                self.assertEqual(fill.call_args_list[index].kwargs['occupancy_flat']['record'],elevated['occupancy_flat']['frames'][index])
+                self.assertEqual(record['surface_stats']['elevation_fill'],entry['stats']['elevation_fill'])
+                with np.load(elevation_output/f"scene-a/{record['sample_token']}.npz",allow_pickle=False) as data:
+                    observed=data['elevation_fill_observed_mask'];inferred=data['elevation_fill_inferred_mask']
+                    result=data['elevation_fill_labels'];heights=data['elevation_fill_heights_global']
+                    self.assertEqual(int(observed.sum()),4)
+                    self.assertEqual(record['elevation_fill']['observed_cells'],int(observed.sum()))
+                    self.assertEqual(record['elevation_fill']['inferred_cells'],int(inferred.sum()))
+                    self.assertEqual(record['elevation_fill']['candidate_cells'],int(data['elevation_fill_candidate_mask'].sum()))
+                    self.assertEqual(record['elevation_fill']['provenance_arrays']['inferred'],'elevation_fill_inferred_mask')
+                    self.assertGreater(int(inferred.sum()),0)
+                    self.assertFalse((observed&inferred).any())
+                    self.assertEqual(float(data['elevation_fill_resolution_m']),.5)
+                    observed_sparse=~data['elevation_fill_sparse_inferred_mask']
+                    observed_cells=dict(zip(map(tuple,data['elevation_fill_sparse_indices'][observed_sparse]),
+                                            data['elevation_fill_sparse_class_ids'][observed_sparse].tolist()))
+                    original_flat=elevated['occupancy_flat']['frames'][index]
+                    self.assertEqual(observed_cells,dict(zip(map(tuple,original_flat['indices']),original_flat['class_ids'])))
+                    np.testing.assert_array_equal(result!=0,observed|inferred)
+                    np.testing.assert_array_equal(data['elevation_fill_observed_labels']!=0,observed)
+                    self.assertTrue((data['elevation_fill_candidate_mask'][inferred]).all())
+                    self.assertTrue((data['elevation_fill_neighbor_count'][inferred]>0).all())
+                    np.testing.assert_array_equal(data['elevation_fill_vote_count'][inferred],6)
+                    np.testing.assert_array_equal(data['elevation_fill_camera_count'][inferred],6)
+                    self.assertFalse(data['elevation_fill_conflict'].any())
+                    np.testing.assert_array_equal(data['elevation_fill_to_global'],expected)
+                    self.assertTrue(np.isfinite(heights[result!=0]).all())
+                    self.assertTrue(np.isnan(heights[result==0]).all())
+                    np.testing.assert_array_equal(data['xyz_lidar'],xyz)
+                    np.testing.assert_array_equal(data['labels'],labels)
+                    np.testing.assert_array_equal(data['filtered_labels'],labels)
+                    mesh=data['elevation_fill_2_triangles_scene']
+                    self.assertEqual(len(mesh),6*int(np.count_nonzero(result)))
+                    np.testing.assert_array_equal(mesh[:,2],0.)
+                    payload_mesh=entry['surfaces']['elevation_fill']['2']
+                    np.testing.assert_array_equal(np.frombuffer(base64.b64decode(payload_mesh['xyz']),'<f4').reshape(-1,3),mesh)
+                with np.load(elevation_output/f"scene-a/bev_map/{record['sample_token']}.npz") as data:
+                    self.assertGreater(int(np.count_nonzero(data['elevation_fill_labels'])),4)
+            with np.load(elevation_output/'scene-a/bev_map/elevation_fill_fused.npz') as data:
+                self.assertGreater(int(np.count_nonzero(data['labels'])),4)
+                self.assertGreater(int(data['observation_count'].max()),1)
+            self.assertEqual(elevated['bev_map']['fused']['elevation_fill']['class_heights_scene'],{'2':0.})
             # Saved exports recover labels from classes.json without a prompt file or sidecar.
             (source/'classes.json').write_text(json.dumps([
                 {'id':cid,'name':name,'color_rgb':([12,34,56] if name=='road' else palette_for(LEGACY_NAMES)[cid].tolist()),**({'display_name':{'road':'定制道路','vehicle':'机动车辆'}[name]}

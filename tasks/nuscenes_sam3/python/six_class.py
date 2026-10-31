@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import gc
 from datetime import datetime, timezone
 from html import escape
 import json
 from pathlib import Path
 import sys
 import time
+from types import ModuleType
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -21,6 +23,7 @@ from tasks.nuscenes_sam3.python.pointcloud_bev import save_bev_images
 from tasks.nuscenes_sam3.python.ground_regions import ground_planes
 from tasks.nuscenes_sam3.python.instance_filter import add_filter_args,config_from_args,clean_point_support
 from tasks.nuscenes_sam3.python.point_support import ProjectedInstances
+from tasks.nuscenes_sam3.python.temporal_semantics import add_temporal_args,temporal_config_from_args
 from tasks.nuscenes_sam3.python.semantic_schema import (categories_from_txt, taxonomy_from_categories,
     palette_for, resolve_planes, LEGACY_NAMES, load_display_names, load_colors)
 
@@ -67,13 +70,24 @@ def colors(labels,palette):
     return Image.fromarray(rgb)
 
 
-def save_frame_bev(output, xyz, prediction, covered, palette, resolution=.2, roi_size=100., max_edge=6., names=None,plane_ids=None,plane_prediction=None):
+def save_frame_bev(output, xyz, prediction, covered, palette, resolution=.2, roi_size=100., max_edge=6., names=None,plane_ids=None,plane_prediction=None,compute_polygon=False):
     names=names or NAMES;plane_ids=resolve_planes(names,default_ids=plane_ids)
     half=roi_size/2
     meta=save_bev_images(output,xyz,prediction,None,covered,names,palette,{},resolution=resolution,
                          bounds=(-half,-half,half,half))
     with np.load(output/'bev_raster.npz',allow_pickle=False) as archive:
         sparse=archive['prediction'].copy()
+    colors(sparse,palette).save(output/'bev_six_sparse.png')
+    if not compute_polygon:
+        details={'compute_polygon':False,'width':sparse.shape[1],'height':sparse.shape[0],
+                 'roi_size_m':roi_size,'resolution_m_per_pixel':resolution,
+                 'bounds_xy_m':[-half,-half,half,half],'orientation':'+x right,+y up','grid_mode':'fixed_roi',
+                 'max_triangle_edge_m':max_edge,'ground_class_ids':list(plane_ids),
+                 'ground_class_names':[names[cid] for cid in plane_ids],'output_taxonomy':names,
+                 'semantic_bev':meta,'evaluation':None,
+                 'reason':'Polygon computation disabled; only original semantic BEV evidence is saved.'}
+        save_json(output/'plane_metadata.json',details)
+        return details
     ground=six_ground_plane(xyz,plane_prediction if plane_prediction is not None else prediction,resolution,roi_size,max_edge,names,plane_ids)
     final=sparse.copy()
     replace=(ground['filled']!=0)&((sparse==255)|(sparse==0)|np.isin(sparse,plane_ids))
@@ -82,7 +96,6 @@ def save_frame_bev(output, xyz, prediction, covered, palette, resolution=.2, roi
     np.savez_compressed(output/'six_class_plane.npz',sparse_prediction=sparse,plane_prediction=final,
                          road_sidewalk_observed=ground['observed'],road_sidewalk_filled=ground['filled'],
                          inferred=inferred,blocked=ground['blocked'])
-    colors(sparse,palette).save(output/'bev_six_sparse.png')
     colors(final,palette).save(output/'bev_six_plane.png')
     colors(ground['filled'],palette).save(output/'road_sidewalk_plane.png')
     source=np.full((*final.shape,3),255,dtype=np.uint8)
@@ -105,7 +118,7 @@ def save_frame_bev(output, xyz, prediction, covered, palette, resolution=.2, roi
     draw_text(draw,(12,n+45+legend_rows*28),f'{roi_size:g}m x {roi_size:g}m | {resolution:g}m/cell | {n}x{n} | max fill edge {max_edge:g}m')
     draw_text(draw,(12,n+70+legend_rows*28),'Plane classes: '+', '.join(names[cid] for cid in plane_ids)+'; blue means inferred fill, not GT.')
     canvas.save(output/'six_class_comparison.png')
-    details={**ground['metadata'],'final_inferred_cells':int(inferred.sum()),
+    details={**ground['metadata'],'compute_polygon':True,'final_inferred_cells':int(inferred.sum()),
              'final_class_cells':{name:int((final==cid).sum()) for cid,name in names.items() if cid},
              'semantic_bev':meta,'evaluation':None,
              'reason':'Custom configured taxonomy; lidarseg has no independent rider label; no unchanged 16-class metric is valid.'}
@@ -113,21 +126,23 @@ def save_frame_bev(output, xyz, prediction, covered, palette, resolution=.2, roi
     return details
 
 
-def page(output,frame_dirs,names=None,plane_ids=None,plane_prediction=None):
+def page(output,frame_dirs,names=None,plane_ids=None,plane_prediction=None,compute_polygon=False):
     names=names or NAMES;plane_ids=resolve_planes(names,default_ids=plane_ids)
     cards=[]
     if (output/'scenes/index.html').is_file():
-        cards.append('<section><h2>交互式场景 / Interactive scenes</h2><p><a href="scenes/index.html">打开3D场景时间轴：零水平面 / BEV多边形、分类染色点云、全部帧叠加与图层控制</a></p></section>')
+        cards.append('<section><h2>交互式场景 / Interactive scenes</h2><p><a href="scenes/index.html">打开3D场景时间轴 / Open scene timeline：分类染色点云、已启用的路面、全部帧叠加与图层控制</a></p></section>')
     for frame in frame_dirs:
-        images=[('Six-class semantic BEV and ground planes',frame/'six_class_comparison.png')]
+        images=[('Semantic BEV and polygon planes / 语义BEV与多边形平面',frame/'six_class_comparison.png')] if compute_polygon else [('Observed semantic BEV / 原始语义BEV',frame/'bev_six_sparse.png')]
         images += [(camera,frame/'cameras'/f'{camera}_comparison.jpg') for camera in CAMERAS]
         for title,path in images:
             target=path.relative_to(output).as_posix()
             cards.append(f'<section><h2>{escape(title)} — {escape(frame.name)}</h2><a href="{escape(target,quote=True)}"><img loading="lazy" src="{escape(target,quote=True)}"></a></section>')
+    note=('Polygon enabled / 已启用多边形计算. Filled cells are inferred, not measured or guaranteed traversable. 填补单元为推断结果。 '
+          if compute_polygon else 'Polygon disabled / 未启用多边形计算. Only original semantic evidence is shown. 仅显示原始语义证据。 ')
     html=('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
           '<title>Configured SAM3 and ground planes</title><style>body{font:16px system-ui;max-width:1550px;margin:24px auto;background:#f5f6fa;padding:0 16px}img{width:100%}section{background:white;padding:12px;margin:22px 0}</style>'
           '<h1>'+escape(' / '.join(name for cid,name in names.items() if cid))+'</h1><p>Plane classes: '+escape(', '.join(names[cid] for cid in plane_ids))+'. '
-          'Other classes remain original semantic evidence. Filled cells are inferred, not measured or guaranteed traversable. No custom-taxonomy accuracy is reported.</p>'+''.join(cards))
+          +note+'No custom-taxonomy accuracy is reported.</p>'+''.join(cards))
     (output/'result.html').write_text(html,encoding='utf-8')
 
 
@@ -146,8 +161,10 @@ def parser():
     p.add_argument('--bev-resolution',type=float,default=.2);p.add_argument('--bev-roi-size',type=float,default=100.)
     p.add_argument('--max-edge',type=float,default=6.)
     p.add_argument('--plane-classes',nargs='+',default=None,help='Class names to render as planes; default sidewalk road')
-    p.add_argument('--no-scene-viewer',action='store_true',help='Skip offline per-scene 3D timeline with both road-plane methods')
+    p.add_argument('--compute-polygon',action='store_true',help='Compute inferred polygon planes from labeled LiDAR points')
+    p.add_argument('--no-scene-viewer',action='store_true',help='Skip offline per-scene 3D timeline')
     add_filter_args(p)
+    add_temporal_args(p)
     p.add_argument('--output-dir',type=Path)
     return p
 
@@ -155,6 +172,7 @@ def parser():
 def main(argv=None):
     args=parser().parse_args(argv);ensure_environment()
     filter_config=config_from_args(args)
+    temporal_config=temporal_config_from_args(args)
     if args.samples<1 or args.start_index<0:raise ValueError('samples>=1 and start-index>=0 required')
     if not all(np.isfinite(x) and 0<=x<=1 for x in (args.score_threshold,args.mask_threshold)):
         raise ValueError('Thresholds must be in [0,1]')
@@ -173,7 +191,7 @@ def main(argv=None):
     frames=[views[i:i+6] for i in range(0,len(views),6)]
     if args.start_index>=len(frames):raise ValueError('start-index outside selected samples')
     selected=frames[args.start_index:args.start_index+args.samples]
-    segmenter=Sam3Segmenter(args.checkpoint.resolve(),args.device,args.precision,args.score_threshold,args.mask_threshold)
+    segmenter=None
     output.mkdir(parents=True,exist_ok=True)
     run={key:str(value) if isinstance(value,Path) else value for key,value in vars(args).items()}
     run.update(status='running',processed_frames=0,taxonomy=names,evaluation=None,plane_class_ids=list(plane_ids),
@@ -188,53 +206,73 @@ def main(argv=None):
               'prompts':list(next((category.prompts for category in categories if category.id==i),()))} for i,name in names.items()])
     completed=[]
     try:
-        for index,frame_views in enumerate(selected):
-            first=frame_views[0];full=dataset.load_lidar(first['lidar_token'])
-            stem=f"{first['scene_name']}_{args.start_index+index:06d}_{first['sample_token']}"
-            frame=output/stem;cameras=frame/'cameras';cameras.mkdir(parents=True)
-            observations=[];point_instances=[]
-            for view in frame_views:
-                started=time.perf_counter()
-                with Image.open(view['image_path']) as source:image=source.convert('RGB')
-                projection=dataset.projection(view);pixels=projection['pixels']
-                support=ProjectedInstances(projection['point_indices'],pixels,view['camera'],len(point_instances))
-                rider=RiderMask((image.height,image.width),names)
-                def collect(mask,record):
-                    rider(mask,record);support(mask,record)
-                prediction,instances=segmenter.predict(image,categories,instance_callback=collect)
-                prediction=rider.apply(prediction)
-                point_instances.extend(support.finalize(prediction))
-                observations.append({'point_indices':projection['point_indices'],'prediction':prediction[pixels[:,1],pixels[:,0]]})
-                name=view['camera'];Image.fromarray(prediction).save(cameras/f'{name}_class_ids.png')
-                colors(prediction,palette).save(cameras/f'{name}_semantics.png')
-                blended=overlay(image,prediction,palette,.5);blended.save(cameras/f'{name}_overlay.jpg',quality=94)
-                panel=Image.new('RGB',(1920,420),'white');draw=ImageDraw.Draw(panel)
-                for j,(title,img) in enumerate((('Original',image),('SAM3 configured classes',blended),('Semantic labels',colors(prediction,palette)))):
-                    panel.paste(img.resize((640,360),Image.Resampling.NEAREST if j==2 else Image.Resampling.BILINEAR),(j*640,30))
-                    draw_text(draw,(j*640+8,8),title)
-                draw_text(draw,(8,398),name+' | '+' / '.join(f'{cid} {label}' for cid,label in names.items() if cid))
-                panel.save(cameras/f'{name}_comparison.jpg',quality=94)
-                save_json(cameras/f'{name}_instances.json',instances)
-                save_json(cameras/f'{name}_source.json',{'camera_token':view['camera_token'],'sample_token':view['sample_token'],'image_path':str(view['image_path'])})
-                print(f'{name}: six-class instances={len(instances)}, assigned={(prediction!=0).mean():.1%}, {time.perf_counter()-started:.1f}s',flush=True)
-            fused=fuse_point_labels(len(full['xyz']),observations,len(names))
-            clean=clean_point_support(full['xyz'],fused['prediction'],point_instances,filter_config,surface_class_ids=plane_ids)
-            from tasks.nuscenes_sam3.python.instance_merge import merge_instance_support
-            merged=merge_instance_support(clean['instances'],surface_class_ids=plane_ids)
-            save_json(frame/'point_instances.json',point_instances)
-            save_json(frame/'instance_merge.json',merged)
-            save_json(frame/'merged_instances.json',merged['instances'])
-            save_json(frame/'point_filter.json',{'metadata':clean['metadata'],'instances':clean['instances']})
-            from tasks.nuscenes_sam3.python.instance_boxes import save_instance_boxes
-            save_instance_boxes(frame/'instance_boxes.json',full['xyz'],merged['instances'],'native LIDAR_TOP XYZ, meters',surface_class_ids=plane_ids)
-            np.savez_compressed(frame/'points.npz',xyz=full['xyz'],**fused,camera_names=np.array([view['camera'] for view in frame_views]),
-                                filtered_prediction=clean['prediction'],filter_keep_mask=clean['keep_mask'],removed_point_indices=clean['removed_indices'])
-            save_frame_bev(frame,full['xyz'],fused['prediction'],fused['covered'],palette,args.bev_resolution,args.bev_roi_size,args.max_edge,names,plane_ids,clean["prediction"])
-            completed.append(frame);run['processed_frames']+=1
+        try:
+            segmenter=Sam3Segmenter(args.checkpoint.resolve(),args.device,args.precision,args.score_threshold,args.mask_threshold)
+            for index,frame_views in enumerate(selected):
+                first=frame_views[0];full=dataset.load_lidar(first['lidar_token'])
+                stem=f"{first['scene_name']}_{args.start_index+index:06d}_{first['sample_token']}"
+                frame=output/stem;cameras=frame/'cameras';cameras.mkdir(parents=True)
+                observations=[];point_instances=[]
+                for view in frame_views:
+                    started=time.perf_counter()
+                    with Image.open(view['image_path']) as source:image=source.convert('RGB')
+                    projection=dataset.projection(view);pixels=projection['pixels']
+                    support=ProjectedInstances(projection['point_indices'],pixels,view['camera'],len(point_instances))
+                    rider=RiderMask((image.height,image.width),names)
+                    def collect(mask,record):
+                        rider(mask,record);support(mask,record)
+                    prediction,instances=segmenter.predict(image,categories,instance_callback=collect)
+                    prediction=rider.apply(prediction)
+                    point_instances.extend(support.finalize(prediction))
+                    observations.append({'point_indices':projection['point_indices'],'prediction':prediction[pixels[:,1],pixels[:,0]]})
+                    name=view['camera'];Image.fromarray(prediction).save(cameras/f'{name}_class_ids.png')
+                    colors(prediction,palette).save(cameras/f'{name}_semantics.png')
+                    blended=overlay(image,prediction,palette,.5);blended.save(cameras/f'{name}_overlay.jpg',quality=94)
+                    panel=Image.new('RGB',(1920,420),'white');draw=ImageDraw.Draw(panel)
+                    for j,(title,img) in enumerate((('Original',image),('SAM3 configured classes',blended),('Semantic labels',colors(prediction,palette)))):
+                        panel.paste(img.resize((640,360),Image.Resampling.NEAREST if j==2 else Image.Resampling.BILINEAR),(j*640,30))
+                        draw_text(draw,(j*640+8,8),title)
+                    draw_text(draw,(8,398),name+' | '+' / '.join(f'{cid} {label}' for cid,label in names.items() if cid))
+                    panel.save(cameras/f'{name}_comparison.jpg',quality=94)
+                    save_json(cameras/f'{name}_instances.json',instances)
+                    save_json(cameras/f'{name}_source.json',{'camera_token':view['camera_token'],'sample_token':view['sample_token'],'image_path':str(view['image_path'])})
+                    print(f'{name}: six-class instances={len(instances)}, assigned={(prediction!=0).mean():.1%}, {time.perf_counter()-started:.1f}s',flush=True)
+                fused=fuse_point_labels(len(full['xyz']),observations,len(names))
+                clean=clean_point_support(full['xyz'],fused['prediction'],point_instances,filter_config,surface_class_ids=plane_ids)
+                from tasks.nuscenes_sam3.python.instance_merge import merge_instance_support
+                merged=merge_instance_support(clean['instances'],surface_class_ids=plane_ids)
+                save_json(frame/'point_instances.json',point_instances)
+                save_json(frame/'instance_merge.json',merged)
+                save_json(frame/'merged_instances.json',merged['instances'])
+                save_json(frame/'point_filter.json',{'metadata':clean['metadata'],'instances':clean['instances']})
+                from tasks.nuscenes_sam3.python.instance_boxes import save_instance_boxes
+                save_instance_boxes(frame/'instance_boxes.json',full['xyz'],merged['instances'],'native LIDAR_TOP XYZ, meters',surface_class_ids=plane_ids)
+                np.savez_compressed(frame/'points.npz',xyz=full['xyz'],**fused,camera_names=np.array([view['camera'] for view in frame_views]),
+                                    filtered_prediction=clean['prediction'],filter_keep_mask=clean['keep_mask'],removed_point_indices=clean['removed_indices'])
+                save_frame_bev(frame,full['xyz'],fused['prediction'],fused['covered'],palette,args.bev_resolution,args.bev_roi_size,args.max_edge,names,plane_ids,clean["prediction"],compute_polygon=args.compute_polygon)
+                completed.append(frame);run['processed_frames']+=1
+            if temporal_config['enabled']:
+                from tasks.nuscenes_sam3.python.temporal_context import generate_temporal_context
+                run['temporal_relabel']=temporal_config
+                run['temporal_context']=generate_temporal_context(args.dataset_dir.resolve(),args.version,
+                    [views[0]['sample_token'] for views in selected],completed,output,segmenter,categories,names,temporal_config,dataset=dataset)
+        finally:
+            # Release inference state before a fresh scene-export metadata index.
+            # 中文：场景导出加载索引前释放模型、回调和末帧大数组；异常时同样清理。
+            del segmenter,dataset
+            support=collect=rider=None
+            full=projection=pixels=observations=point_instances=None
+            prediction=instances=fused=clean=merged=None
+            image=blended=panel=draw=img=None
+            views=frames=selected=frame_views=first=view=None
+            gc.collect()
+            torch=sys.modules.get('torch')
+            if isinstance(torch,ModuleType) and getattr(torch,'__file__',None) and torch.cuda.is_available():
+                torch.cuda.empty_cache()
         if not args.no_scene_viewer:
             from tasks.nuscenes_sam3.python.scene_export import export_scenes
-            export_scenes(output,output/'scenes',args.dataset_dir.resolve(),plane_classes=[names[cid] for cid in plane_ids],point_filter=filter_config,version=args.version)
-        page(output,completed,names,plane_ids);run['status']='completed'
+            export_scenes(output,output/'scenes',args.dataset_dir.resolve(),plane_classes=[names[cid] for cid in plane_ids],point_filter=filter_config,version=args.version,temporal_relabel=temporal_config,compute_polygon=args.compute_polygon)
+        page(output,completed,names,plane_ids,compute_polygon=args.compute_polygon);run['status']='completed'
     except BaseException as error:
         run.update(status='interrupted' if isinstance(error,KeyboardInterrupt) else 'failed',error=str(error));raise
     finally:

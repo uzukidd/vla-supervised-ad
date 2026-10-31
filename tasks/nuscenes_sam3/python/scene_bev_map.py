@@ -173,11 +173,11 @@ def _flat_occupancy_records(payload,plane_ids,frame_count):
     return resolution,origin,plane_z,records
 
 
-def raster_occupancy_flat(record,source_resolution,origin,grid):
-    """Look up each common-grid center in its exact half-open sparse XY cell."""
+def _raster_sparse_fields(record,fields,source_resolution,origin,grid):
+    """Sample sparse fields together at half-open scene-lattice cell centers."""
     lookup={tuple(key):i for i,key in enumerate(record['indices'])}
     width,height=grid['width'],grid['height'];resolution=grid['resolution']
-    labels=np.zeros((height,width),np.uint8);counts=np.zeros((height,width),np.uint64)
+    output={key:np.zeros((height,width),np.asarray(values).dtype) for key,values in fields.items()}
     x=grid['x_min']+(np.arange(width)+.5)*resolution
     ix=np.floor((x-origin[0])/source_resolution).astype(np.int64)
     for first in range(0,height,128):
@@ -187,16 +187,118 @@ def raster_occupancy_flat(record,source_resolution,origin,grid):
         selected=np.fromiter((lookup.get((int(col),int(row)),-1) for row in iy for col in ix),
                              dtype=np.int64,count=(last-first)*width).reshape(last-first,width)
         valid=selected>=0
-        labels[first:last][valid]=record['class_ids'][selected[valid]]
-        counts[first:last][valid]=record['point_counts'][selected[valid]]
-    return labels,counts
+        for key,values in fields.items():output[key][first:last][valid]=values[selected[valid]]
+    return output
+
+
+def raster_occupancy_flat(record,source_resolution,origin,grid):
+    """Look up each common-grid center in its exact half-open sparse XY cell."""
+    output=_raster_sparse_fields(record,{'labels':record['class_ids'],'counts':record['point_counts']},
+                                 source_resolution,origin,grid)
+    return output['labels'],output['counts']
+
+
+def _aligned_elevation_record(archive,record,plane_ids):
+    """Read absolute scene XY keys; rectangular raster origins are not lattice origins."""
+    names=('indices','class_ids','heights_global','inferred_mask')
+    keys=[f'elevation_fill_sparse_{name}' for name in names]
+    if not any(key in archive for key in keys):return None
+    if not all(key in archive for key in keys):raise ValueError('Incomplete aligned elevation sparse arrays')
+    result={name:np.asarray(archive[key]) for name,key in zip(names,keys)}
+    indices=result['indices'];n=len(indices)
+    if indices.ndim!=2 or indices.shape[1]!=2 or indices.dtype.kind not in 'iu':
+        raise ValueError('Aligned elevation indices must have integer shape (N, 2)')
+    if len({tuple(key) for key in indices})!=n:raise ValueError('Aligned elevation indices must be unique per frame')
+    if result['class_ids'].shape!=(n,) or result['class_ids'].dtype.kind not in 'iu' or not np.isin(result['class_ids'],plane_ids).all():
+        raise ValueError('Aligned elevation class_ids must use saved plane IDs')
+    if result['heights_global'].shape!=(n,) or result['heights_global'].dtype.kind not in 'iuf' or not np.isfinite(result['heights_global']).all():
+        raise ValueError('Aligned elevation heights_global must be finite and align with indices')
+    if result['inferred_mask'].shape!=(n,) or result['inferred_mask'].dtype.kind!='b':
+        raise ValueError('Aligned elevation inferred_mask must be boolean and align with indices')
+    report=record.get('elevation_fill',{})
+    resolution=float(archive['elevation_fill_resolution_m'] if 'elevation_fill_resolution_m' in archive else report.get('resolution_m',np.nan))
+    origin=np.asarray(archive['elevation_fill_lattice_origin_scene'] if 'elevation_fill_lattice_origin_scene' in archive else report.get('lattice_origin_scene'),float)
+    if not np.isfinite(resolution) or resolution<=0 or origin.shape!=(2,) or not np.isfinite(origin).all():
+        raise ValueError('Aligned elevation requires positive resolution and finite lattice_origin_scene')
+    result.update(resolution=resolution,origin=origin)
+    result['class_ids']=result['class_ids'].astype(np.uint8)
+    result['heights_global']=result['heights_global'].astype(float)
+    return result
+
+
+def _elevation_scene_heights(indices,heights_global,resolution,origin,scene_to_global):
+    xy=origin+(indices+.5)*resolution
+    if abs(scene_to_global[2,2])<1e-10:raise ValueError('Scene transform cannot represent global elevation heights')
+    return (heights_global-scene_to_global[2,3]-xy@scene_to_global[2,:2])/scene_to_global[2,2]
+
+
+def _fuse_aligned_elevation(records,plane_ids,scene_to_global,original=None,plane_z=0.):
+    """Preserve original fused winners, then add inferred-only frame-majority cells.
+
+    中文：原始融合标签具有权威性，仅在其外部按每帧一票融合推断单元。
+    """
+    resolution=records[0]['resolution'];origin=records[0]['origin']
+    original_lookup={} if original is None else {tuple(key):int(cid) for key,cid in zip(original['indices'],original['class_ids'])}
+    candidates={};original_heights={};original_support={}
+    for record in records:
+        if not np.isclose(record['resolution'],resolution,rtol=0,atol=1e-12) or not np.allclose(record['origin'],origin,rtol=0,atol=1e-12):
+            raise ValueError('Aligned elevation frames must share one scene lattice')
+        for key,cid,height,inferred in zip(record['indices'],record['class_ids'],record['heights_global'],record['inferred_mask']):
+            key=tuple(key);cid=int(cid);height=float(height)
+            if key in original_lookup:
+                if cid==original_lookup[key] and not inferred:
+                    original_heights.setdefault(key,[]).append(height)
+                    original_support[key]=original_support.get(key,0)+1
+            elif inferred or original is None:
+                candidates.setdefault(key,{}).setdefault(cid,[]).append(height)
+    keys=sorted(set(original_lookup)|set(candidates))
+    indices=np.asarray(keys,np.int64).reshape(-1,2);n=len(keys)
+    labels=np.empty(n,np.uint8);heights=np.empty(n,float);inferred=np.empty(n,bool)
+    count=np.zeros(n,np.uint32);votes=np.zeros((len(plane_ids),n),np.uint32)
+    conflict=np.zeros(n,bool);tie=np.zeros(n,bool)
+    channels={cid:index for index,cid in enumerate(plane_ids)}
+    for i,key in enumerate(keys):
+        if key in original_lookup:
+            cid=original_lookup[key];labels[i]=cid;inferred[i]=False
+            support=original_heights.get(key,[])
+            xy=origin+(indices[i]+.5)*resolution
+            heights[i]=float(np.median(support)) if support else float(scene_to_global[2,:2]@xy+scene_to_global[2,2]*plane_z+scene_to_global[2,3])
+            count[i]=original_support.get(key,0);votes[channels[cid],i]=count[i]
+        else:
+            choices=candidates[key];cid=min(choices,key=lambda value:(-len(choices[value]),value))
+            labels[i]=cid;inferred[i]=True;heights[i]=float(np.mean(choices[cid]))
+            for candidate,values in choices.items():votes[channels[candidate],i]=len(values)
+            count[i]=sum(map(len,choices.values()));conflict[i]=len(choices)>1
+            tie[i]=sum(len(values)==len(choices[cid]) for values in choices.values())>1
+    heights_scene=_elevation_scene_heights(indices,heights,resolution,origin,scene_to_global)
+    return {'resolution':resolution,'origin':origin,'lattice_origin_scene':origin,
+            'plane_z_scene':float(plane_z),'indices':indices,'class_ids':labels,
+            'heights_global':heights,'heights_scene':heights_scene,'inferred_mask':inferred,
+            'observation_count':count,'class_votes':votes,'vote_class_ids':np.asarray(plane_ids,np.uint8),
+            'conflict':conflict,'tie':tie}
+
+
+def _raster_aligned_elevation(record,grid):
+    fields={key:record[key] for key in ('heights_global','inferred_mask')}
+    fields['labels']=record['class_ids']
+    for key in ('heights_scene','observation_count','conflict','tie'):
+        if key in record:fields[key]=record[key]
+    if 'class_votes' in record:
+        fields.update({f'votes_{i}':votes for i,votes in enumerate(record['class_votes'])})
+    output=_raster_sparse_fields(record,fields,record['resolution'],record['origin'],grid)
+    for key in ('heights_global','heights_scene'):
+        if key in output:output[key][output['labels']==0]=np.nan
+    if 'class_votes' in record:
+        output['class_votes']=np.asarray([output.pop(f'votes_{i}') for i in range(len(record['vote_class_ids']))],np.uint32).reshape(len(record['vote_class_ids']),grid['height'],grid['width'])
+        output['class_ids']=record['vote_class_ids']
+    return output
 
 
 def build_scene_maps(scene_dir,manifest,resolution=.2,source_scene_dir=None,occupancy_flat=None):
     """Build saved surface maps and optionally rasterize authoritative flat occupancy."""
     scene_dir=Path(scene_dir);source=Path(source_scene_dir or scene_dir)
     classes,plane_ids=scene_taxonomy(manifest)
-    bounds=[];available_methods=None;frame_class_heights={}
+    bounds=[];available_methods=None;frame_class_heights={};aligned_records=[]
     flat_records=None
     if occupancy_flat is not None:
         flat_resolution,flat_origin,flat_z,flat_records=_flat_occupancy_records(occupancy_flat,plane_ids,len(manifest['frames']))
@@ -209,10 +311,14 @@ def build_scene_maps(scene_dir,manifest,resolution=.2,source_scene_dir=None,occu
         flat_heights={str(cid):flat_z for cid in plane_ids}
     for record in manifest['frames']:
         with np.load(source/f"{record['sample_token']}.npz",allow_pickle=False) as archive:
-            methods={method for method in ('polygon','grid_projection','ipm') if f'{method}_labels' in archive}
-            if 'polygon' not in methods:raise ValueError('Saved scene requires polygon_labels')
+            methods={method for method in ('polygon','grid_projection','ipm','elevation_fill') if f'{method}_labels' in archive}
             if available_methods is None:available_methods=methods
             elif methods!=available_methods:raise ValueError('Saved scene frames have different surface methods')
+            aligned=_aligned_elevation_record(archive,record,plane_ids)
+            aligned_records.append(aligned)
+            if aligned is not None and len(aligned['indices']):
+                bounds.extend([aligned['origin']+aligned['indices'].min(0)*aligned['resolution'],
+                               aligned['origin']+(aligned['indices'].max(0)+1)*aligned['resolution']])
             for method in methods:
                 for cid in plane_ids:
                     triangles=archive[f'{method}_{cid}_triangles_scene']
@@ -229,16 +335,31 @@ def build_scene_maps(scene_dir,manifest,resolution=.2,source_scene_dir=None,occu
     grid['plane_class_ids']=plane_ids
     scene_to_global=np.array(manifest['metadata']['scene_to_global'],float)
     global_to_scene=np.linalg.inv(scene_to_global)
-    frames=[];maps={method:[] for method in ('polygon','grid_projection','ipm') if method in (available_methods or {'polygon'})}
+    elevation_flat_heights={str(cid):float(global_to_scene[2,3]) for cid in plane_ids}
+    aligned_fused=None
+    if any(record is not None for record in aligned_records):
+        if any(record is None for record in aligned_records):raise ValueError('Aligned elevation sparse arrays must exist in every frame')
+        if flat_records is not None and any(not np.isclose(record['resolution'],flat_resolution,rtol=0,atol=1e-12) or not np.allclose(record['origin'],flat_origin,rtol=0,atol=1e-12) for record in aligned_records):
+            raise ValueError('Aligned elevation lattice must match occupancy_flat resolution and origin')
+        aligned_fused=_fuse_aligned_elevation(aligned_records,plane_ids,scene_to_global,
+                        flat_records[-1] if flat_records is not None else None,flat_z if flat_records is not None else 0.)
+    if not available_methods and flat_records is None:raise ValueError('Saved scene requires surface labels or occupancy_flat')
+    frames=[];maps={method:[] for method in ('polygon','grid_projection','ipm','elevation_fill') if method in (available_methods or set())}
     destination=scene_dir/'bev_map';destination.mkdir(parents=True,exist_ok=False)
     for frame_index,record in enumerate(manifest['frames']):
         token=record['sample_token'];entry={};numeric={}
         with np.load(source/f'{token}.npz',allow_pickle=False) as archive:
             for method in maps:
+                if method=='elevation_fill' and aligned_fused is not None:
+                    sampled=_raster_aligned_elevation(aligned_records[frame_index],grid)
+                    current=sampled['labels']
+                    maps[method].append(current);entry[method]=map_payload(current)
+                    numeric.update({f'elevation_fill_{key}':value for key,value in sampled.items()})
+                    continue
                 labels=archive[f'{method}_labels']
                 if labels.ndim!=2 or labels.dtype!=np.uint8 or np.any(labels==255) or not np.isin(labels,[0,*plane_ids]).all():
                     raise ValueError(f'{method} surface labels must use saved plane IDs')
-                if method in ('ipm','grid_projection'):
+                if method in ('ipm','grid_projection','elevation_fill'):
                     key=f'{method}_to_global'
                     source_to_global=record[key] if key in record else archive[key]
                     transform=global_to_scene@np.asarray(source_to_global,float);height=0.
@@ -254,8 +375,12 @@ def build_scene_maps(scene_dir,manifest,resolution=.2,source_scene_dir=None,occu
                         raster=raster_surface(class_source,transform,record['resolution_m'],record['roi_size_m'],grid,height)
                         combined[(combined==0)&(raster!=0)]=raster[(combined==0)&(raster!=0)]
                     current=combined
-                if method in ('ipm','grid_projection'):current=raster_surface(labels,transform,record['resolution_m'],record['roi_size_m'],grid,height)
+                if method in ('ipm','grid_projection','elevation_fill'):current=raster_surface(labels,transform,record['resolution_m'],record['roi_size_m'],grid,height)
                 maps[method].append(current);entry[method]=map_payload(current);numeric[f'{method}_labels']=current
+        if 'elevation_fill' in entry:
+            entry['elevation_fill_flat']={**entry['elevation_fill'],'class_heights_scene':elevation_flat_heights}
+            numeric['elevation_fill_flat_labels']=numeric['elevation_fill_labels']
+            numeric['elevation_fill_flat_plane_z_scene']=np.asarray(global_to_scene[2,3],dtype=np.float64)
         if flat_records is not None:
             current,counts=raster_occupancy_flat(flat_records[frame_index],flat_resolution,flat_origin,grid)
             entry['occupancy_flat']={**map_payload(current),'class_heights_scene':flat_heights}
@@ -268,7 +393,7 @@ def build_scene_maps(scene_dir,manifest,resolution=.2,source_scene_dir=None,occu
     for entry in classes:palette[entry['id']]=entry.get('color',[255,255,255])
     palette[0]=255
     for method,frame_maps in maps.items():
-        fused=fuse_maps(frame_maps,plane_ids)
+        fused=_raster_aligned_elevation(aligned_fused,grid) if method=='elevation_fill' and aligned_fused is not None else fuse_maps(frame_maps,plane_ids)
         np.savez_compressed(destination/f'{method}_fused.npz',**fused)
         Image.fromarray(palette[fused['labels']]).save(destination/f'{method}_map.png')
         Image.fromarray(np.where(fused['conflict'],255,0).astype(np.uint8)).save(destination/f'{method}_conflicts.png')
@@ -283,6 +408,18 @@ def build_scene_maps(scene_dir,manifest,resolution=.2,source_scene_dir=None,occu
                          'tie_cells':int(fused['tie'].sum()),'total_frame_votes':int(fused['observation_count'].sum()),
                          'max_frame_observations':int(fused['observation_count'].max()),
                          'class_cells':fused_payload[method]['class_cells']}
+        if method=='elevation_fill':
+            # Reuse semantic arrays and votes; only display heights change. / 复用标签与投票，仅修改显示高度。
+            flat_fused=dict(fused)
+            flat_fused['plane_z_scene']=np.asarray(global_to_scene[2,3],dtype=np.float64)
+            flat_fused['class_heights_scene']=np.full(len(plane_ids),global_to_scene[2,3],dtype=np.float64)
+            for key,height in (('heights_global',0.),('heights_scene',global_to_scene[2,3])):
+                if key in flat_fused:flat_fused[key]=np.where(fused['labels']!=0,height,np.nan)
+            np.savez_compressed(destination/'elevation_fill_flat_fused.npz',**flat_fused)
+            Image.fromarray(palette[fused['labels']]).save(destination/'elevation_fill_flat_map.png')
+            Image.fromarray(np.where(fused['conflict'],255,0).astype(np.uint8)).save(destination/'elevation_fill_flat_conflicts.png')
+            fused_payload['elevation_fill_flat']={**fused_payload[method],'class_heights_scene':elevation_flat_heights}
+            summary['elevation_fill_flat']=dict(summary[method])
     if flat_records is not None:
         # The producer already fused 3D voxel winners before collapsing XY.
         # 生产端先融合三维体素赢家再展平XY；此处保留该权威结果，不再按帧投票。
@@ -317,8 +454,38 @@ def build_scene_maps(scene_dir,manifest,resolution=.2,source_scene_dir=None,occu
                                     'display_heights':'All saved plane classes use fixed plane_z_scene / 所有保存的平面类别均使用固定场景平面高度'}
         metadata['fusion']+='; occupancy_flat uses the authoritative supplied fused sparse record without a frame re-vote'
         metadata['display_heights']+=' Flat occupancy uses fixed plane_z_scene for every plane class. 展平占据对所有平面类别使用固定场景平面高度。'
+    if 'elevation_fill' in maps:
+        metadata['elevation_fill']={
+            'source':'Separate inferred surface export; raw labeled LiDAR height support and camera-mask votes / 独立推断路面导出：原始已标注激光高度支持与相机掩码投票',
+            'provenance':'Source frame NPZ keeps observed_labels, observed_mask, inferred_mask, candidate_mask and support/vote arrays separately / 源帧NPZ分别保存观测标签、观测与推断掩码、候选与支持投票数组',
+            'sampling':'Yaw-only elevation_fill_to_global defines grid XY; individual global heights affect mesh Z only / 仅含偏航的网格变换定义XY，各单元全局高度仅影响网格Z',
+            'fusion':'One vote per assigned cell per frame, including inferred cells; counts are prediction votes, not direct observations / 每帧每个已分配单元投一票，含推断单元；计数为预测投票而非直接观测'}
+    result={'grid':grid,'frames':frames,'fused':fused_payload,'metadata':metadata}
+    if aligned_fused is not None:
+        policy={
+            'resolution':aligned_fused['resolution'],'lattice_origin_scene':aligned_fused['origin'].tolist(),
+            'preserve_policy':'Preserve every occupancy_flat.fused cell and class; vote only inferred per-frame sparse cells outside its footprint / 保留原始融合占据单元及类别，仅在其外部对逐帧推断单元投票',
+            'fusion':'One inferred vote per frame per original-lattice cell; largest count wins, ties use smallest class ID / 原始格网每帧每单元一票，多数获胜，同票取最小类别ID',
+            'heights':'Original cells use the median of matching observed per-frame heights, or plane_z_scene if unavailable; inferred cells use the mean of winning-class frame heights / 原始单元采用同类观测帧高度中位数，无支持时采用原平面高度；推断单元采用获胜类别帧高度均值',
+            'sampling':'Sparse absolute scene XY voxel indices are authoritative; dense BEV display samples their half-open footprints at map_resolution / 绝对场景XY体素索引为权威，稠密显示按map_resolution采样半开单元',
+            'sparse_archive':'elevation_fill_aligned_fused.npz'}
+        if flat_records is None:
+            policy['preserve_policy']='No original fused occupancy supplied; vote all assigned sparse frame cells / 未提供原始融合占据，对所有已分配稀疏单元逐帧投票'
+        metadata['elevation_fill'].update(policy)
+        np.savez_compressed(destination/'elevation_fill_aligned_fused.npz',**aligned_fused)
+        result['aligned_elevation_fill']={key:value.tolist() if isinstance(value,np.ndarray) else value for key,value in aligned_fused.items()}
+        result['aligned_elevation_fill']['metadata']=policy
+    if 'elevation_fill' in maps:
+        metadata['elevation_fill_flat']={
+            **metadata['elevation_fill'],'source_method':'elevation_fill',
+            'labels_array':'elevation_fill_labels','aligned_sparse_source':'aligned_elevation_fill' if aligned_fused is not None else None,
+            'plane_z_global_m':0.,'plane_z_scene':float(global_to_scene[2,3]),
+            'class_heights_scene':elevation_flat_heights,
+            'fusion':'Reuse elevation_fill labels, conflicts, counts and votes exactly; no additional votes / 完整复用高程填补标签、冲突、计数及投票，不新增投票',
+            'heights':'Fixed global Z=0; source elevation heights remain in elevation_fill / 固定全局Z=0；原高程保留在elevation_fill',
+            'display_heights':'Fixed global Z=0 transformed into scene coordinates / 全局Z=0固定平面转换至场景坐标'}
     save_json(destination/'metadata.json',metadata)
-    return {'grid':grid,'frames':frames,'fused':fused_payload,'metadata':metadata}
+    return result
 
 
 def upgrade_viewers(input_dir,output_dir,resolution=.2):
@@ -334,7 +501,7 @@ def upgrade_viewers(input_dir,output_dir,resolution=.2):
         payload,end=json.JSONDecoder().raw_decode(html[start:])
         target=output/manifest['scene'];target.mkdir()
         numeric_source=Path(manifest.get('numeric_scene_source',str(original)))
-        maps=build_scene_maps(target,manifest,resolution,numeric_source)
+        maps=build_scene_maps(target,manifest,resolution,numeric_source,occupancy_flat=payload.get('occupancy_flat'))
         payload['bev_map']=maps
         payload['classes']=maps['metadata']['classes']
         payload['plane_class_ids']=maps['metadata']['plane_class_ids']

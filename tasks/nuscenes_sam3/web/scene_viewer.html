@@ -14,12 +14,16 @@
 <header><div><h1>nuScenes 场景浏览器 <span class="muted">/ Scene Viewer</span></h1><small id="sceneTitle"></small></div><span class="badge">离线 3D · 全量点云 / Offline · Full point cloud</span></header>
 <main><aside>
 <section><h2>图层 / Layers</h2>
-<label class="check"><input type="checkbox" id="polygonLayer" checked>多边形平面 / Polygon</label>
+<label class="check" id="polygonControl"><input type="checkbox" id="polygonLayer">多边形平面 / Polygon</label>
 <label class="check" id="occupancyFlatControl" hidden><input type="checkbox" id="occupancy_flatLayer">表面占据铺平 / Surface occupancy at Z=0</label>
 <p class="method-note" id="occupancyFlatNote" hidden>Only surface-class voxels are flattened to Z=0; overlapping XY cells vote by semantic support. 中文：仅将 surface 类别体素铺平到 Z=0，重叠 XY 格按语义支持点数投票。</p>
+<label class="check" id="elevationFillControl" hidden><input type="checkbox" id="elevation_fillLayer">邻域高程补洞 / Neighbor-height fill</label>
+<p class="method-note" id="elevationFillNote" hidden>Uses the original occupancy voxel size and scene lattice; observed cells retain their labels and positions. Unknown cells use original neighbor heights and current camera semantics. 中文：沿用原占据体素分辨率、场景格网和原点，已有格子的位置及标签不变；空格使用原邻格高程回投语义补标，无邻格保持未知，不递归传播。</p>
+<label class="check" id="elevationFillFlatControl" hidden><input type="checkbox" id="elevation_fill_flatLayer">补洞后铺平 / Filled surface at Z=0</label>
+<p class="method-note" id="elevationFillFlatNote" hidden>Flatten the filled surface to global Z=0; preserve the original occupancy grid, XY and class colors. 中文：将补洞结果拍扁到全局 Z=0，保留原占据格网、XY 位置和类别配色。</p>
 <label class="check" id="gridProjectionControl" hidden><input type="checkbox" id="grid_projectionLayer">零水平面栅格投影 / Z=0 grid projection</label>
 <p class="method-note" id="gridProjectionNote" hidden>Sample camera semantic pixels inside each Z=0 cell and vote; unknown cells stay blank. 中文：对 Z=0 栅格采集相机语义像素投票，未知区域留空。</p>
-<div id="mapOptions" hidden><label class="map-options" id="groundMapChoice" hidden>地面方法 / Ground <select id="groundMapMethod"><option value="polygon">LiDAR 多边形 / Polygon</option><option value="occupancy_flat">表面占据铺平 / Flattened surface occupancy</option><option value="grid_projection">零水平面栅格投影 / Z=0 projection</option></select></label><label class="check"><input id="mapGrid" type="checkbox" checked>地图网格 / Grid</label><p class="method-note">多边形地图；空白表示未知区域。 / Polygon map; blank = unknown.</p></div>
+<div id="mapOptions" hidden><label class="map-options" id="groundMapChoice" hidden>地面方法 / Ground <select id="groundMapMethod"><option value="polygon">LiDAR 多边形 / Polygon</option><option value="occupancy_flat">表面占据铺平 / Flattened surface occupancy</option><option value="elevation_fill">邻域高程补洞 / Neighbor-height fill</option><option value="elevation_fill_flat">补洞后铺平 / Filled surface at Z=0</option><option value="grid_projection">零水平面栅格投影 / Z=0 projection</option></select></label><label class="check"><input id="mapGrid" type="checkbox" checked>地图网格 / Grid</label><p class="method-note">多边形地图；空白表示未知区域。 / Polygon map; blank = unknown.</p></div>
 <label class="check"><input type="checkbox" id="pointLayer" checked>染色点云 / Points</label>
 <label class="check"><input type="checkbox" id="groundPointLayer">指定平面点云 / Plane-class points</label>
 <label class="check"><input type="checkbox" id="bboxLayer">实例 3D 框 / Instance 3D boxes</label>
@@ -72,10 +76,18 @@ const DATA = __SCENE_DATA__;
     const planeClassIds = selectedPlanes.slice(),planeIds = new Set(planeClassIds);
     const hasGridProjection=DATA.frames.some(frame=>frame.surfaces && Object.hasOwn(frame.surfaces,'grid_projection'));
     const hasOccupancyFlat=DATA.frames.some(frame=>frame.surfaces && Object.hasOwn(frame.surfaces,'occupancy_flat'));
-    const surfaceMethods=['polygon',...(hasGridProjection?['grid_projection']:[]),...(hasOccupancyFlat?['occupancy_flat']:[])];
+    const hasElevationFill=DATA.frames.some(frame=>frame.surfaces && Object.hasOwn(frame.surfaces,'elevation_fill'));
+    const hasElevationFillFlat=DATA.frames.some(frame=>frame.surfaces && Object.hasOwn(frame.surfaces,'elevation_fill_flat'));
+    const hasPolygon=DATA.frames.some(frame=>frame.surfaces && Object.hasOwn(frame.surfaces,'polygon'));
+    const surfaceMethods=[...(hasPolygon?['polygon']:[]),...(hasGridProjection?['grid_projection']:[]),...(hasOccupancyFlat?['occupancy_flat']:[]),...(hasElevationFill?['elevation_fill']:[]),...(hasElevationFillFlat?['elevation_fill_flat']:[])];
+    $('polygonControl').hidden=!hasPolygon;$('polygonLayer').checked=hasPolygon;
+    const defaultSurface=hasPolygon?'polygon':hasOccupancyFlat?'occupancy_flat':surfaceMethods[0];
+    if(defaultSurface)$(defaultSurface+'Layer').checked=true;
+    $('elevationFillFlatControl').hidden=!hasElevationFillFlat;$('elevationFillFlatNote').hidden=!hasElevationFillFlat;
+    $('elevationFillControl').hidden=!hasElevationFill;$('elevationFillNote').hidden=!hasElevationFill;
     $('occupancyFlatControl').hidden=!hasOccupancyFlat;$('occupancyFlatNote').hidden=!hasOccupancyFlat;
     $('gridProjectionControl').hidden=!hasGridProjection;$('gridProjectionNote').hidden=!hasGridProjection;
-    const state = {mode:'3d',mapMethod:'polygon',mapCells:0,mapConflictCells:0,mapGrid:true,frame:0,allFrames:false,classIds:new Set(classes.filter(c=>c.id!==0).map(c=>c.id)),methods:new Set(['polygon']),points:true,groundPoints:false,boxes:false,boxCount:0,boxDrawCalls:0,occupancy:false,occupancyCount:0,occupancyPointCount:0,unassignedOccupancy:false,unassignedOccupancyCount:0,unassignedOccupancyPointCount:0,trajectory:true,playing:false,pointCount:0,triangleCount:0,drawCalls:0,pointDrawCalls:0,surfaceDrawCalls:0,renderCount:0};
+    const state = {mode:'3d',mapMethod:'polygon',mapCells:0,mapConflictCells:0,mapGrid:true,frame:0,allFrames:false,classIds:new Set(classes.filter(c=>c.id!==0).map(c=>c.id)),methods:new Set(defaultSurface?[defaultSurface]:[]),points:true,groundPoints:false,boxes:false,boxCount:0,boxDrawCalls:0,occupancy:false,occupancyCount:0,occupancyPointCount:0,unassignedOccupancy:false,unassignedOccupancyCount:0,unassignedOccupancyPointCount:0,trajectory:true,playing:false,pointCount:0,triangleCount:0,drawCalls:0,pointDrawCalls:0,surfaceDrawCalls:0,renderCount:0};
     classes.forEach(c => {
       const label = document.createElement('label'); label.className = 'check';
       const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.dataset.class = String(c.id); checkbox.checked = state.classIds.has(c.id);
@@ -172,8 +184,13 @@ const DATA = __SCENE_DATA__;
     $('bevMapView').disabled=!hasMap;$('bevMapView').title=hasMap?'正交语义栅格地图 · +X 向右 / +Y 向上':'此文件未包含 BEV 地图，请使用支持 bev_map 的导出文件。';
     const hasProjectedMap=Boolean(hasMap && mapData.fused.grid_projection);
     const hasFlatMap=Boolean(hasMap && mapData.fused.occupancy_flat);
-    for(const option of $('groundMapMethod').options)option.hidden=option.disabled=(option.value==='grid_projection'&&!hasProjectedMap)||(option.value==='occupancy_flat'&&!hasFlatMap);
-    $('groundMapChoice').hidden=!hasProjectedMap&&!hasFlatMap;
+    const hasElevationMap=Boolean(hasMap && mapData.fused.elevation_fill);
+    const hasElevationFlatMap=Boolean(hasMap && mapData.fused.elevation_fill_flat);
+    const hasPolygonMap=Boolean(hasMap && mapData.fused.polygon);
+    for(const option of $('groundMapMethod').options)option.hidden=option.disabled=(option.value==='polygon'&&!hasPolygonMap)||(option.value==='grid_projection'&&!hasProjectedMap)||(option.value==='occupancy_flat'&&!hasFlatMap)||(option.value==='elevation_fill'&&!hasElevationMap)||(option.value==='elevation_fill_flat'&&!hasElevationFlatMap);
+    const availableMapMethods=Array.from($('groundMapMethod').options).filter(option=>!option.disabled);
+    if(availableMapMethods.length){state.mapMethod=(availableMapMethods.find(option=>option.value===defaultSurface)||availableMapMethods[0]).value;$('groundMapMethod').value=state.mapMethod;}
+    $('groundMapChoice').hidden=availableMapMethods.length<2;
     const mapView={x:0,y:0,scale:1,fitted:false},mapRuns=new Map(),mapImages=new Map();
     const originalHint=document.querySelector('.hint').innerHTML,originalWarning=$('trailWarning').textContent;
     function decodeRuns(source) {
@@ -478,7 +495,7 @@ const DATA = __SCENE_DATA__;
     $('selectAll').addEventListener('click',()=>selectClasses(true));$('selectNone').addEventListener('click',()=>selectClasses(false));
     function fit(){camera.target=center.slice();camera.distance=radius*Math.max(2.65,2.65/Math.max(.25,canvas.clientWidth/canvas.clientHeight));camera.yaw=-Math.PI/3;camera.pitch=Math.PI/3;invalidate();}
     $('scene3dView').addEventListener('click',()=>setMode('3d'));$('bevMapView').addEventListener('click',()=>setMode('bev-map'));
-    $('groundMapMethod').addEventListener('change',event=>{const method=event.target.value;if(method==='polygon'||(method==='grid_projection'&&hasProjectedMap)||(method==='occupancy_flat'&&hasFlatMap)){state.mapMethod=method;invalidate();}});
+    $('groundMapMethod').addEventListener('change',event=>{const method=event.target.value;if((method==='polygon'&&hasPolygonMap)||(method==='grid_projection'&&hasProjectedMap)||(method==='occupancy_flat'&&hasFlatMap)||(method==='elevation_fill'&&hasElevationMap)||(method==='elevation_fill_flat'&&hasElevationFlatMap)){state.mapMethod=method;invalidate();}});
     $('mapGrid').addEventListener('change',event=>{state.mapGrid=event.target.checked;invalidate();});
     $('exportMap').addEventListener('click',()=>{if(state.mode!=='bev-map')return;render();const link=document.createElement('a');link.download=`${DATA.scene || 'scene'}-${state.mapMethod}-${state.allFrames?'fused':state.frame+1}-bev.png`;link.href=mapCanvas.toDataURL('image/png');link.click();});
     $('fitView').addEventListener('click',()=>state.mode==='bev-map'?fitMap():fit());$('topView').addEventListener('click',()=>{camera.pitch=Math.PI/2-.001;invalidate();});$('orbitView').addEventListener('click',()=>{camera.pitch=Math.PI/3;invalidate();});
