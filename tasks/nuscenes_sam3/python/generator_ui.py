@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import threading
+from time import monotonic
 from urllib.parse import urlsplit,unquote,parse_qs
 from collections import defaultdict
 from zipfile import BadZipFile, ZipFile
@@ -32,8 +33,27 @@ from tasks.nuscenes_sam3.python.temporal_semantics import validate_temporal
 def utcnow():return datetime.now(timezone.utc).isoformat()
 
 
+def elapsed_seconds(run):
+    start = run.get('_started_monotonic')
+    if start is not None and run['status'] in ('starting', 'running', 'stopping'):
+        return round(max(0.0, monotonic() - start), 3)
+    recorded = run.get('elapsed_seconds')
+    if type(recorded) in (float, int) and 0 <= recorded < float('inf'):
+        return recorded
+    try:
+        created, finished = (datetime.fromisoformat(run[key]) for key in ('created_at', 'finished_at'))
+        return round(max(0.0, (finished - created).total_seconds()), 3)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 DATASET_VERSIONS=('v1.0-mini','v1.0-trainval')
 LABEL_SOURCES=('occupancy_flat_fused','elevation_fill_flat_fused')
+BOX_DEFAULTS={'box_model_root':'/mnt/d/Workplace/bevfusion_pytorch',
+              'box_checkpoint':'/mnt/d/Workplace/bevfusion_pytorch/data/checkpoints/bevfusion-det.pth',
+              'box_config':'/mnt/d/Workplace/bevfusion_pytorch/config/convfuser.yaml',
+              'box_score_threshold':.3,'box_backend':'auto'}
+BOX_BACKENDS=('auto','reference','cuda','compatible')
 REQUIRED_TABLES=('scene','sample','sample_data','sensor','calibrated_sensor','ego_pose')
 
 
@@ -82,7 +102,7 @@ def dataset_scenes(dataset_dir,version='v1.0-mini'):
 def initial_config(dataset_dir,classes_file,version='v1.0-mini'):
     scenes=dataset_scenes(dataset_dir,version)
     return {'version':version,'classes':[{'name':name,'display_name':ZH.get(name,name),'prompts':' | '.join(prompts),'plane':name in ('sidewalk','road')} for name,prompts in parse_class_file(classes_file)],
-            'scenes':scenes,'defaults':{'samples':1,'start_index':0,'map_resolution':.2,'bev_resolution':.2,'bev_roi_size':100.,'max_edge':6.,'compute_polygon':False,'compute_grid_projection':False,'grid_projection_samples':3,'grid_projection_max_distance':80.,'compute_elevation_fill':False,'elevation_fill_radius':2,'elevation_fill_max_distance':80.,'occupancy_resolution':.5,'device':'cuda','point_filter':validate_filter(None),'temporal_relabel':validate_temporal(None)}}
+            'scenes':scenes,'defaults':{**BOX_DEFAULTS,'samples':1,'start_index':0,'map_resolution':.2,'bev_resolution':.2,'bev_roi_size':100.,'max_edge':6.,'compute_polygon':False,'compute_grid_projection':False,'grid_projection_samples':3,'grid_projection_max_distance':80.,'compute_elevation_fill':False,'elevation_fill_radius':2,'elevation_fill_max_distance':80.,'occupancy_resolution':.5,'device':'cuda','point_filter':validate_filter(None),'temporal_relabel':validate_temporal(None)}}
 
 
 def validated_classes(rows):
@@ -161,6 +181,22 @@ def validated_config(raw,available):
     config['elevation_fill_max_distance']=fill_distance
     config['device']=raw.get('device','cuda')
     if config['device'] not in ('cuda','cpu'):raise ValueError('device只能为cuda或cpu')
+    for name in ('box_model_root','box_checkpoint','box_config'):
+        value=raw.get(name,BOX_DEFAULTS[name])
+        if not isinstance(value,str) or not value.strip() or any(ord(char)<32 or 127<=ord(char)<=159 for char in value):
+            raise ValueError(f'{name} 必须是非空路径文本且不能包含控制字符 / Must be a nonempty path without control characters')
+        config[name]=value.strip()
+    score=raw.get('box_score_threshold',BOX_DEFAULTS['box_score_threshold'])
+    if isinstance(score,bool) or not isinstance(score,(int,float)):
+        raise ValueError('box_score_threshold 必须是0至1的有限数值 / Must be a finite number from 0 to 1')
+    try:score=float(score)
+    except OverflowError:raise ValueError('box_score_threshold 必须是0至1的有限数值 / Must be a finite number from 0 to 1') from None
+    if not isfinite(score) or not 0<=score<=1:
+        raise ValueError('box_score_threshold 必须是0至1的有限数值 / Must be a finite number from 0 to 1')
+    config['box_score_threshold']=score
+    config['box_backend']=raw.get('box_backend',BOX_DEFAULTS['box_backend'])
+    if config['box_backend'] not in BOX_BACKENDS:
+        raise ValueError('box_backend 必须为 auto/reference/cuda/compatible / Unsupported detector backend')
     config['point_filter']=validate_filter(raw.get('point_filter'))
     config['temporal_relabel']=validate_temporal(raw.get('temporal_relabel'))
     estimate=total-start if count==0 else min(count,total-start)
@@ -181,6 +217,7 @@ def command_for(config,dataset_dir,classes_file,output):
     temporal=validate_temporal(config.get('temporal_relabel'))
     temporal_args=(['--temporal-relabel',*[argument for key in ('max_time_gap','depth_tolerance','depth_relative','pixel_radius','min_votes')
                     for argument in ('--temporal-'+key.replace('_','-'),str(temporal[key]))]] if temporal['enabled'] else [])
+    box_args=[argument for key in BOX_DEFAULTS for argument in ('--'+key.replace('_','-'),str(config.get(key,BOX_DEFAULTS[key])))]
     return [sys.executable,'-u','-m','tasks.nuscenes_sam3.python.scene_export',
             '--dataset-dir',str(dataset_dir),'--version',config.get('version','v1.0-mini'),'--classes-file',str(classes_file),'--split','all',
             '--scenes',*config['scenes'],'--samples',str(config['samples']),'--start-index',str(config['start_index']),
@@ -188,7 +225,7 @@ def command_for(config,dataset_dir,classes_file,output):
             '--map-resolution',str(config['map_resolution']),'--bev-resolution',str(config['bev_resolution']),
             '--bev-roi-size',str(config['bev_roi_size']),'--max-edge',str(config['max_edge']),'--occupancy-resolution',str(config['occupancy_resolution']),
             '--device',config['device'],'--output-dir',str(output),
-            '--point-filter',point_filter['algorithm'],*filter_args,*polygon_args,*projection_args,*elevation_fill_args,*temporal_args]
+            '--point-filter',point_filter['algorithm'],*filter_args,*polygon_args,*projection_args,*elevation_fill_args,*temporal_args,*box_args]
 
 
 class Generator:
@@ -246,6 +283,7 @@ class Generator:
 
     def snapshot(self,run):
         data={key:value for key,value in run.items() if not key.startswith('_')}
+        data['elapsed_seconds']=elapsed_seconds(run)
         log=Path(run['directory'])/'run.log'
         if log.is_file():
             with log.open('rb') as stream:
@@ -268,6 +306,7 @@ class Generator:
         if any(row['status'] in ('starting','running','stopping') for row in self.runs.values()):raise ValueError('已有任务运行中，请等待完成或停止后再生成')
 
     def _schedule(self,run,command):
+        run['_started_monotonic']=monotonic()
         self.runs[run['id']]=run;self.persist(run)
         worker=threading.Thread(target=self._worker,args=(run,command),daemon=True);run['_thread']=worker;worker.start()
         return self.snapshot(run)
@@ -435,7 +474,8 @@ class Generator:
                 code=process.wait()
             with self.lock:
                 cancelled=run['status']=='stopping'
-                run.update(status='stopped' if cancelled else 'completed' if code==0 else 'failed',exit_code=code,finished_at=utcnow())
+                run.update(status='stopped' if cancelled else 'completed' if code==0 else 'failed',
+                           exit_code=code,finished_at=utcnow(),elapsed_seconds=elapsed_seconds(run))
                 if code==0 and run.get('kind')=='bev_dataset':
                     run['result_url']=None;run['progress']['current']=run['progress']['total']
                 elif code==0 and (Path(run['output_dir'])/'scenes/index.html').is_file():
@@ -443,7 +483,8 @@ class Generator:
                 self.persist(run)
         except BaseException as error:
             with self.lock:
-                run.update(status='failed',error=str(error),finished_at=utcnow());self.persist(run)
+                run.update(status='failed',error=str(error),finished_at=utcnow(),elapsed_seconds=elapsed_seconds(run))
+                self.persist(run)
 
     def stop(self,identifier):
         with self.lock:

@@ -203,6 +203,76 @@ def save_occupancy_grid(scene_dir, frame_xyz: Iterable[np.ndarray], resolution: 
     return payload
 
 
+def _class_subset_voxels(record, allowed):
+    """Reduce votes after filtering classes, not after choosing a mixed winner."""
+    indices = record['indices']
+    totals = {}
+    winners = {}
+    for index, cid, count in record['vote_counts']:
+        if cid not in allowed:
+            continue
+        totals[index] = totals.get(index, 0) + count
+        candidate = (count, -cid)
+        if index not in winners or candidate > winners[index]:
+            winners[index] = candidate
+    return {tuple(indices[index]): (-winner[1], totals[index]) for index, winner in winners.items()}
+
+
+def _winning_voxels(record):
+    return {tuple(key): (cid, count) for key, cid, count in
+            zip(record['indices'], record['class_ids'], record['point_counts'])}
+
+
+def save_densified_occupancy_grid(scene_dir, raw, plane_ids, *, surface=None, dynamic=None):
+    """Save one grid per frame: scene-wide surface, observed objects, dense objects."""
+    resolution = float(raw['resolution'])
+    origin = raw['origin']
+    frame_count = len(raw['frames'])
+    for layer in (surface, dynamic):
+        if layer is not None and (layer['resolution'] != resolution or layer['origin'] != origin
+                                  or len(layer['frames']) != frame_count):
+            raise ValueError('Densified occupancy sources must share a voxel lattice and frame count')
+
+    plane_ids = set(plane_ids)
+    base = (_winning_voxels(surface['fused']) if surface is not None
+            else _class_subset_voxels(raw['fused'], plane_ids))
+    frames = []
+    arrays = {}
+    summaries = []
+    for i, raw_frame in enumerate(raw['frames']):
+        non_surface_ids = {cid for _, cid, _ in raw_frame['vote_counts']} - plane_ids
+        merged = dict(base)
+        merged.update(_class_subset_voxels(raw_frame, non_surface_ids))
+        if dynamic is not None:
+            merged.update(_winning_voxels(dynamic['frames'][i]))
+        keys = sorted(merged)
+        indices = np.asarray(keys, dtype=np.int64).reshape(-1, 3)
+        classes = np.fromiter((merged[key][0] for key in keys), dtype=np.uint8, count=len(keys))
+        counts = np.fromiter((merged[key][1] for key in keys), dtype=np.uint64, count=len(keys))
+        prefix = f'frame_{i}'
+        arrays.update({f'{prefix}_indices': indices, f'{prefix}_class_ids': classes, f'{prefix}_counts': counts})
+        record = _frame_record(indices, counts, classes)
+        record.pop('vote_counts')
+        frames.append(record)
+        summaries.append({key: record[key] for key in ('voxel_count', 'point_count')})
+
+    metadata = {
+        'frame_count': frame_count,
+        'surface_source': 'fused_elevation_fill' if surface is not None else 'all_frame_surface_points',
+        'non_surface_source': 'current_frame_labeled_non_surface_points',
+        'object_source': 'densified_track_points_at_current_frame_pose',
+        'overlap_priority_high_to_low': ['dense_object', 'current_non_surface', 'fused_surface'],
+        'point_counts': 'support counts of selected sources; not unique LiDAR returns',
+        'occupied_only': True,
+    }
+    header = {'resolution': resolution, 'origin': origin, 'metadata': metadata}
+    output_dir = Path(scene_dir)
+    np.savez_compressed(output_dir / 'densified_occupancy_grid.npz', **arrays)
+    (output_dir / 'densified_occupancy_grid.json').write_text(
+        json.dumps({**header, 'frames': summaries}, indent=2) + '\n', encoding='utf-8')
+    return {**header, 'frames': frames}
+
+
 def _validate_plane_ids(plane_ids) -> tuple[int, ...]:
     if isinstance(plane_ids, (str, bytes)):
         raise ValueError("plane_ids must be a nonempty sequence of unique class IDs")
@@ -222,6 +292,70 @@ def _validate_plane_ids(plane_ids) -> tuple[int, ...]:
     if len(set(result)) != len(result):
         raise ValueError("plane_ids must be unique")
     return tuple(sorted(result))
+
+
+def surface_occupancy_from_elevation(indices2d, labels, heights_scene, resolution, origin2d, plane_ids) -> dict:
+    """Lift canonical elevation cells into synthetic surface voxels, one center per cell."""
+    resolution = _validate_resolution(resolution)
+    planes = _validate_plane_ids(plane_ids)
+    indices = np.asarray(indices2d)
+    if indices.shape == (0,):
+        indices = np.empty((0, 2), dtype=np.int64)
+    if indices.ndim != 2 or indices.shape[1] != 2 or indices.dtype.kind not in 'iu':
+        raise ValueError('elevation indices must have integer shape (N, 2)')
+    if indices.dtype.kind == 'u' and np.any(indices > np.iinfo(np.int64).max):
+        raise ValueError('elevation indices exceed int64 range')
+    indices = indices.astype(np.int64, copy=False)
+    label_values = np.asarray(labels)
+    if len(indices) == 0 and label_values.shape == (0,):
+        label_values = np.empty(0, dtype=np.uint8)
+    classes = _validate_labels(label_values, len(indices))
+    heights = np.asarray(heights_scene, dtype=np.float64)
+    origin = np.asarray(origin2d, dtype=np.float64)
+    if heights.shape != (len(indices),) or origin.shape != (2,) or not np.isfinite(origin).all():
+        raise ValueError('elevation heights and finite XY origin must align with cells')
+    selected = np.isin(classes, planes)
+    indices, classes, heights = indices[selected], classes[selected], heights[selected]
+    if not np.isfinite(heights).all():
+        raise ValueError('surface elevation cells require finite scene heights')
+    if len(np.unique(indices, axis=0)) != len(indices):
+        raise ValueError('surface elevation XY cells must be unique')
+    scaled_z = np.floor(heights / resolution)
+    if np.any(scaled_z < -(2.0 ** 63)) or np.any(scaled_z >= 2.0 ** 63):
+        raise ValueError('surface elevation voxel indices exceed int64 range')
+    keys = np.column_stack((indices, scaled_z.astype(np.int64)))
+    record = _frame_record(keys, np.ones(len(keys), dtype=np.uint64), classes)
+    record.pop('vote_counts')  # Synthetic centers carry no raw LiDAR semantic votes.
+    record['metadata'] = {
+        'geometry_source': 'elevation_fill_cell_centers',
+        'synthetic_geometry': True,
+        'includes_observed_and_inferred_cells': True,
+        'point_count_source': 'one_synthetic_center_per_surface_cell',
+        'point_counts_are_lidar_returns': False,
+        'source_class_ids': list(planes),
+        'height_source': 'estimated_elevation_scene_z',
+        'z_index_rule': 'floor(height_scene / resolution); origin_z=0',
+    }
+    return record
+
+
+def save_surface_occupancy_grid(scene_dir, payload: dict) -> None:
+    """Save numeric synthetic surface arrays and their separate evidence metadata."""
+    output_dir = Path(scene_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    arrays = {}
+    for prefix, record in [('fused', payload['fused'])] + [
+            (f'frame_{index}', record) for index, record in enumerate(payload['frames'])]:
+        arrays[f'{prefix}_indices'] = np.asarray(record['indices'], dtype=np.int64).reshape((-1, 3))
+        arrays[f'{prefix}_class_ids'] = np.asarray(record['class_ids'], dtype=np.uint8)
+        arrays[f'{prefix}_counts'] = np.asarray(record['point_counts'], dtype=np.uint64)
+    np.savez_compressed(output_dir / 'surface_occupancy_grid.npz', **arrays)
+    summary = {key: payload[key] for key in ('resolution', 'origin', 'metadata')}
+    fields = ('voxel_count', 'point_count', 'metadata')
+    summary['frames'] = [{key: frame[key] for key in fields} for frame in payload['frames']]
+    summary['fused'] = {key: payload['fused'][key] for key in fields}
+    (output_dir / 'surface_occupancy_grid.json').write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + '\n', encoding='utf-8')
 
 
 def _validate_flat_input(occupancy, plane_z_scene):

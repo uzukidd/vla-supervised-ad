@@ -23,11 +23,11 @@ from tasks.nuscenes_sam3.python.semantic_schema import saved_schema,saved_displa
 from tasks.nuscenes_sam3.python.instance_filter import add_filter_args,config_from_args,validate_filter
 from tasks.nuscenes_sam3.python.filter_support import clean_saved_support,save_cleaning
 from tasks.nuscenes_sam3.python.instance_merge import merge_instance_support
-from tasks.nuscenes_sam3.python.instance_boxes import save_instance_boxes
-from tasks.nuscenes_sam3.python.occupancy_grid import build_occupancy_grid,save_occupancy_grid,flatten_surface_occupancy,save_flat_occupancy
+from tasks.nuscenes_sam3.python.occupancy_grid import build_occupancy_grid,save_occupancy_grid,flatten_surface_occupancy,save_flat_occupancy,surface_occupancy_from_elevation,save_surface_occupancy_grid,save_densified_occupancy_grid
 from tasks.nuscenes_sam3.python.temporal_semantics import add_temporal_args,temporal_config_from_args,validate_temporal
 
 COLORS = [(170,177,188),(210,70,180),(210,155,20),(35,110,225),(200,55,45),(40,160,85),(125,65,210)]
+DEFAULT_BOX_MODEL_ROOT = Path('/mnt/d/Workplace/bevfusion_pytorch')
 LABELS = ['未分配 / unassigned','人行道 / sidewalk','道路 / road','行人 / pedestrian','车辆 / vehicle','两轮车 / bike','骑乘者 / rider']
 
 
@@ -116,6 +116,23 @@ def packed(array: np.ndarray, dtype: str) -> str:
     return base64.b64encode(np.asarray(array,dtype=dtype).tobytes(order='C')).decode('ascii')
 
 
+def elevation_surface_points(indices, labels, heights_scene, resolution, origin, plane_ids):
+    """Pack all canonical observed and filled cells at their estimated center heights."""
+    indices=np.asarray(indices,dtype=np.int64).reshape(-1,2)
+    labels=np.asarray(labels,dtype=np.uint8)
+    heights=np.asarray(heights_scene,dtype=np.float64)
+    if labels.shape!=(len(indices),) or heights.shape!=labels.shape:
+        raise ValueError('Aligned elevation indices, labels and scene heights required')
+    selected=np.isin(labels,plane_ids)
+    xy=np.asarray(origin,dtype=np.float64)+(indices[selected].astype(np.float64)+.5)*resolution
+    xyz=np.column_stack((xy,heights[selected]))
+    if not np.isfinite(xyz).all():raise ValueError('Surface points require finite estimated heights')
+    return {'xyz':packed(xyz,'<f4'),'labels':packed(labels[selected],'u1'),'count':len(xyz),
+            'metadata':{'geometry_source':'elevation_fill_cell_centers','synthetic_geometry':True,
+                        'includes_observed_and_inferred_cells':True,'source_class_ids':list(plane_ids),
+                        'point_counts_are_lidar_returns':False,'height_source':'estimated_elevation_scene_z'}}
+
+
 def project_camera_points(xyz_global: np.ndarray, camera: dict, image_size: tuple[int, int]):
     """Project global LiDAR points to unique camera pixels, retaining nearest indices."""
     xyz=np.asarray(xyz_global)
@@ -171,9 +188,88 @@ def project_camera_points(xyz_global: np.ndarray, camera: dict, image_size: tupl
     return indices[chosen],pixels[chosen],depth[indices[chosen]]
 
 
+def _clip_camera_box_edge(start, end, width, height):
+    """Clip a projected edge to image bounds using Liang–Barsky intervals."""
+    delta=end-start
+    lower,upper=0.,1.
+    for direction,distance in ((-delta[0],start[0]),(delta[0],width-1-start[0]),
+                               (-delta[1],start[1]),(delta[1],height-1-start[1])):
+        if direction==0:
+            if distance<0:return None
+            continue
+        ratio=distance/direction
+        if direction<0:lower=max(lower,ratio)
+        else:upper=min(upper,ratio)
+        if lower>upper:return None
+    clipped=np.stack((start+lower*delta,start+upper*delta))
+    if not np.isfinite(clipped).all():return None
+    return np.clip(clipped,(0.,0.),(width-1.,height-1.))
+
+
+def project_camera_boxes(boxes, scene_to_global, camera, image_size):
+    """Project visible cuboid edges, clipping at camera Z=.1 and image bounds."""
+    if not boxes:return []
+    scene_transform=np.asarray(scene_to_global,dtype=np.float64)
+    camera_transform=np.asarray(camera['camera_to_global'],dtype=np.float64)
+    intrinsic=np.asarray(camera['intrinsic'],dtype=np.float64)
+    if (scene_transform.shape!=(4,4) or camera_transform.shape!=(4,4) or intrinsic.shape!=(3,3)
+            or not all(np.isfinite(matrix).all() for matrix in (scene_transform,camera_transform,intrinsic))):
+        raise ValueError('Box projection requires finite scene/camera 4x4 transforms and 3x3 intrinsic')
+    global_to_camera=np.linalg.inv(camera_transform)
+    width,height=image_size
+    standard_edges=((0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7))
+    projected_boxes=[]
+    for box in boxes:
+        corners=np.asarray(box.get('corners_scene',[]),dtype=np.float64)
+        if corners.shape!=(8,3) or not np.isfinite(corners).all():continue
+        camera_corners=transform_points(transform_points(corners,scene_transform),global_to_camera)
+        visible_edges=[]
+        for edge in box.get('edges') or standard_edges:
+            if (len(edge)!=2 or any(isinstance(index,(bool,np.bool_)) or not isinstance(index,(int,np.integer))
+                                   or not 0<=index<8 for index in edge)):
+                continue
+            start,end=camera_corners[list(edge)].copy()
+            if start[2]<.1 and end[2]<.1:continue
+            if start[2]<.1:
+                start=start+(.1-start[2])/(end[2]-start[2])*(end-start)
+                start[2]=.1
+            elif end[2]<.1:
+                end=end+(.1-end[2])/(start[2]-end[2])*(start-end)
+                end[2]=.1
+            homogeneous=np.stack((start,end))@intrinsic.T
+            if not np.isfinite(homogeneous).all() or np.any(homogeneous[:,2]<=1e-12):continue
+            pixels=homogeneous[:,:2]/homogeneous[:,2,None]
+            if not np.isfinite(pixels).all():continue
+            clipped=_clip_camera_box_edge(pixels[0],pixels[1],width,height)
+            if clipped is not None:visible_edges.append(clipped)
+        if visible_edges:projected_boxes.append((box,visible_edges))
+    return projected_boxes
+
+
+def _draw_camera_boxes(image, projected_boxes, palette):
+    """Draw the same clipped geometry on a copy of any camera base product."""
+    product=image.copy();draw=ImageDraw.Draw(product)
+    for box,edges in projected_boxes:
+        color=tuple(int(value) for value in palette[int(box['class_id'])])
+        for edge in edges:draw.line(tuple(float(value) for value in edge.reshape(-1)),fill=color,width=3)
+        label=str(box.get('class_name',box['class_id']))
+        if box.get('track_id') is not None:label=f"#{box['track_id']} {label}"
+        if box.get('score') is not None:label+=f" {float(box['score']):.2f}"
+        # ASCII class names work with PIL's default font on older Pillow versions too.
+        label=label.encode('ascii','replace').decode('ascii')
+        bounds=draw.textbbox((0,0),label)
+        text_width,text_height=bounds[2]-bounds[0],bounds[3]-bounds[1]
+        anchor=np.concatenate(edges).min(axis=0)
+        x=max(0.,min(float(anchor[0]),product.width-text_width-4))
+        y=max(0.,min(float(anchor[1])-text_height-6,product.height-text_height-4))
+        draw.rectangle((x,y,x+text_width+4,y+text_height+4),fill=color)
+        draw.text((x+2-bounds[0],y+2-bounds[1]),label,fill=(0,0,0))
+    return product
+
+
 def camera_images(cameras, scene_dir: Path, sample_token: str, masks, names, colors=None,
-                  xyz_global=None,point_labels=None) -> list[dict]:
-    """Link originals, SAM3 overlays and optional projected LiDAR products."""
+                  xyz_global=None,point_labels=None,boxes=None,scene_to_global=None) -> list[dict]:
+    """Link originals, semantic overlays and independent LiDAR/box combinations."""
     if len(cameras)!=len(masks):raise ValueError('Each camera requires a saved semantic mask')
     if (xyz_global is None)!=(point_labels is None):raise ValueError('xyz_global and point_labels must be supplied together')
     if xyz_global is not None:
@@ -219,6 +315,17 @@ def camera_images(cameras, scene_dir: Path, sample_token: str, masks, names, col
             record.update(points_src=points_target.relative_to(scene_dir).as_posix(),
                           overlay_points_src=overlay_points_target.relative_to(scene_dir).as_posix(),
                           projected_point_count=len(indices))
+        if boxes is not None:
+            projected_boxes=project_camera_boxes(boxes,scene_to_global,camera,(width,height))
+            box_bases=[('boxes_src','boxes',original),('overlay_boxes_src','overlay_boxes',semantic)]
+            if xyz_global is not None:
+                box_bases.extend((('points_boxes_src','points_boxes',points_image),
+                                  ('overlay_points_boxes_src','overlay_points_boxes',overlay_points)))
+            for key,suffix,base in box_bases:
+                box_target=image_dir/f"{camera['camera']}_{suffix}.png"
+                _draw_camera_boxes(base,projected_boxes,palette).save(box_target)
+                record[key]=box_target.relative_to(scene_dir).as_posix()
+            record['projected_box_count']=len(projected_boxes)
         images.append(record)
     return images
 
@@ -276,8 +383,13 @@ def _validate_elevation_options(compute_elevation_fill, elevation_fill_radius, e
         raise ValueError('elevation-fill-max-distance must be finite and positive')
 
 
-def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=None,max_frames=0,plane_z=0.,max_distance=80.,max_edge=None,map_resolution=.2,plane_classes=None,point_filter=None,bev_resolution=None,bev_roi_size=None,compute_grid_projection=False,grid_projection_samples=3,grid_projection_max_distance=80.,version='v1.0-mini',occupancy_resolution=.5,temporal_relabel=None,compute_elevation_fill=False,elevation_fill_radius=2,elevation_fill_max_distance=80.,compute_polygon=False) -> dict:
+def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=None,max_frames=0,plane_z=0.,max_distance=80.,max_edge=None,map_resolution=.2,plane_classes=None,point_filter=None,bev_resolution=None,bev_roi_size=None,compute_grid_projection=False,grid_projection_samples=3,grid_projection_max_distance=80.,version='v1.0-mini',occupancy_resolution=.5,temporal_relabel=None,compute_elevation_fill=False,elevation_fill_radius=2,elevation_fill_max_distance=80.,compute_polygon=False,box_model_root=DEFAULT_BOX_MODEL_ROOT,box_checkpoint=None,box_config=None,box_score_threshold=.3,box_backend='auto',box_device='cuda') -> dict:
     if not isinstance(compute_polygon,(bool,np.bool_)):raise ValueError('compute-polygon must be boolean')
+    box_model_root=Path(box_model_root)
+    box_checkpoint=Path(box_checkpoint) if box_checkpoint is not None else box_model_root/'data/checkpoints/bevfusion-det.pth'
+    box_config=Path(box_config) if box_config is not None else box_model_root/'config/convfuser.yaml'
+    if isinstance(box_score_threshold,(bool,np.bool_)) or not np.isfinite(box_score_threshold) or not 0<=box_score_threshold<=1:
+        raise ValueError('box-score-threshold must be finite and in 0..1')
     filter_config=validate_filter(point_filter)
     temporal_config=validate_temporal(temporal_relabel)
     if isinstance(occupancy_resolution,(bool,np.bool_)) or not np.isfinite(occupancy_resolution) or occupancy_resolution<=0:
@@ -330,8 +442,15 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
                      elevation_fill_max_distance=float(elevation_fill_max_distance))
     if temporal_config['enabled']:state['temporal_relabel']=temporal_config
     save_json(output/'run_config.json',state)
+    detector=None
     try:
+        from tasks.nuscenes_sam3.python.object_tracking import MAX_GAP_SECONDS, SceneTracker
+        from tasks.nuscenes_sam3.python.object_pointclouds import ObjectPointClouds, restored_object_frames
+
         for scene_name,records in groups.items():
+            records=sorted(records,key=lambda row:int(lidars[row['sample']['token']]['timestamp']))
+            tracker=SceneTracker()
+            object_clouds=ObjectPointClouds(names)
             scene_dir=output/scene_name;scene_dir.mkdir()
             first_cameras=dataset.cameras(records[0]['sample']['token'])
             scene_to_global=ego_yaw_frame(first_cameras[0]['ego_pose'],0.)
@@ -345,7 +464,7 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
                        'point_filter':filter_config,'complete_scene':len(records)==len(all_scene_samples),'plane_class_ids':list(plane_ids),'plane_classes':[names[i] for i in plane_ids],
                        'compute_polygon':bool(compute_polygon),
                         'limitations':'Only exported frames are included. Enabled inferred surfaces are predictions from semantic evidence. '
-                         'The surfaces are not GT. All-frame overlay retains moving-object trails; no object tracking/motion compensation. '
+                         'The surfaces are not GT. Object IDs are associated within this scene. All-frame detection boxes show multiple timestamps without motion compensation. '
                          'Point coordinates are rigidly pose-aligned without sampling or flattening.'}}
             payload['metadata']['surface_methods']=(['polygon'] if compute_polygon else [])+(['grid_projection'] if compute_grid_projection else [])+(['elevation_fill','elevation_fill_flat'] if compute_elevation_fill else [])
             if compute_elevation_fill:
@@ -361,6 +480,7 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
                 payload['metadata']['temporal_relabel']=temporal_config
                 payload['metadata']['temporal_relabel_note']='Only originally unassigned points sample adjacent camera semantic masks; point positions unchanged, dynamic motion not compensated; no fabricated instance IDs.'
             frame_manifest=[]
+            surface_occupancy_frames=[]
             for row in records:
                 frame=row['path'];sample=row['sample'];token=sample['token'];cameras=dataset.cameras(token)
                 masks=load_saved_masks(frame,cameras)
@@ -392,8 +512,31 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
                     print(f"TEMPORAL {token}: filled={int(fill.sum())}, originally_unknown={int((prediction==0).sum())}",flush=True)
                 merged=merge_instance_support(clean['instances'],surface_class_ids=plane_ids)
                 save_json(scene_dir/f'{token}_instance_merge.json',merged)
-                boxes=save_instance_boxes(scene_dir/f'{token}_boxes.json',xyz_scene,merged['instances'],
-                                           coordinate_frame=payload['metadata']['coordinate_frame'],surface_class_ids=plane_ids)
+                raw_path=dataset.root/scan['filename']
+                if not raw_path.is_file():
+                    raise FileNotFoundError(f'BEVFusion detection requires the original Nx5 LiDAR file (XYZ, intensity, ring): {raw_path}. Saved points.npz XYZ alone cannot supply the missing intensity.')
+                raw_points=np.fromfile(raw_path,dtype='<f4')
+                if not raw_points.size or raw_points.size%5:
+                    raise ValueError(f'BEVFusion requires a nonempty float32 Nx5 LiDAR file: {raw_path}')
+                raw_points=raw_points.reshape(-1,5)
+                if detector is None:
+                    from tasks.nuscenes_sam3.python.bevfusion_detection import BEVFusionFrameDetector
+                    detector=BEVFusionFrameDetector(model_root=box_model_root,checkpoint=box_checkpoint,
+                        config=box_config,device=box_device,score_threshold=box_score_threshold,backend=box_backend)
+                boxes=detector.detect(points=raw_points,cameras=cameras,lidar_to_global=lidar_to_global,
+                                      lidar_to_scene=lidar_to_scene,names=names,surface_class_ids=plane_ids)
+                boxes['boxes'],object_samples,box_filter_report=object_clouds.filter(
+                    boxes['boxes'],xyz_scene,filtered_prediction)
+                tracker.update(boxes['boxes'],int(scan['timestamp']),len(payload['frames']))
+                object_clouds.add(object_samples)
+                boxes['metadata']['semantic_box_filter']=box_filter_report
+                boxes['metadata']['eligible_instances']=len(boxes['boxes'])
+                boxes['metadata']['cuboids']=len(boxes['boxes'])
+                boxes['metadata']['point_support']='Saved matching LiDAR point indices for evaluated cuboids'
+                boxes['metadata']['tracking_method']='constant_velocity_kalman_hungarian'
+                boxes['metadata']['instance_scope']='Frame-local detection IDs plus scene-local track IDs'
+                save_json(scene_dir/f'{token}_boxes.json',boxes)
+                del raw_points
                 polygon=six_ground_plane(xyz,filtered_prediction,resolution,roi_size,edge,names,plane_ids) if compute_polygon else None
                 save_cleaning(scene_dir/'cleaning'/token,xyz,prediction,clean,roi_size,resolution)
                 archive_arrays={'xyz_lidar':xyz,'xyz_scene':xyz_scene,'labels':prediction,
@@ -499,7 +642,8 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
                 name=frame.name
                 entry={'sample_token':token,'frame_name':name,'timestamp_us':int(sample['timestamp']),
                        'time_s':(int(sample['timestamp'])-first_timestamp)/1e6,'ego':ego.tolist(),
-                        'camera_images':camera_images(cameras,scene_dir,token,masks,names,colors,xyz_global=world,point_labels=filtered_prediction),
+                        'camera_images':camera_images(cameras,scene_dir,token,masks,names,colors,xyz_global=world,
+                            point_labels=filtered_prediction,boxes=boxes['boxes'],scene_to_global=scene_to_global),
                        'points':{'xyz':packed(xyz_scene,'<f4'),'labels':packed(filtered_prediction,'u1'),'count':len(xyz)},
                        'bounding_boxes':[{key:value for key,value in box.items() if key!='point_indices'} for box in boxes['boxes']],
                         'surfaces':surfaces,'stats':{
@@ -511,6 +655,20 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
                     entry['stats']['grid_projection_cells']=int(np.count_nonzero(projection['labels']))
                     entry['stats']['grid_projection']=projection['metadata']
                 if elevation is not None:
+                    # Solve global Z at the original scene-lattice XY centers, including any rigid tilt.
+                    surface_indices=elevation['sparse_indices']
+                    surface_labels=elevation['sparse_class_ids']
+                    surface_xy=np.asarray(perframe_flat['origin'],dtype=np.float64)+(np.asarray(surface_indices,dtype=np.float64)+.5)*elevation['cell_resolution']
+                    if abs(scene_to_global[2,2])<1e-12:raise ValueError('Scene transform cannot resolve elevation scene Z')
+                    surface_heights=(np.asarray(elevation['sparse_heights_global'],dtype=np.float64)-scene_to_global[2,3]-surface_xy@scene_to_global[2,:2])/scene_to_global[2,2]
+                    surface_record=surface_occupancy_from_elevation(surface_indices,surface_labels,surface_heights,
+                        elevation['cell_resolution'],perframe_flat['origin'],plane_ids)
+                    surface_record['metadata'].update(
+                        observed_cells=int(np.count_nonzero(~np.asarray(elevation['sparse_inferred_mask'],dtype=bool))),
+                        inferred_cells=int(np.count_nonzero(elevation['sparse_inferred_mask'])))
+                    surface_occupancy_frames.append(surface_record)
+                    entry['surface_points']=elevation_surface_points(surface_indices,surface_labels,surface_heights,
+                        elevation['cell_resolution'],perframe_flat['origin'],plane_ids)
                     entry['stats']['elevation_fill_cells']=int(np.count_nonzero(elevation['labels']))
                     entry['stats']['elevation_fill']=elevation_report
                     entry['stats']['elevation_fill_flat_cells']=entry['stats']['elevation_fill_cells']
@@ -596,6 +754,33 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
             payload['bev_map']=build_scene_maps(scene_dir,manifest,map_resolution,occupancy_flat=flat)
             aligned_elevation=payload['bev_map'].get('aligned_elevation_fill')
             if aligned_elevation is not None:
+                if len(surface_occupancy_frames)!=len(payload['frames']):
+                    raise RuntimeError('Surface occupancy requires elevation for every exported frame')
+                surface_fused=surface_occupancy_from_elevation(aligned_elevation['indices'],
+                    aligned_elevation['class_ids'],aligned_elevation['heights_scene'],
+                    aligned_elevation['resolution'],aligned_elevation['origin'],plane_ids)
+                surface_fused['metadata'].update(
+                    observed_cells=int(np.count_nonzero(~np.asarray(aligned_elevation['inferred_mask'],dtype=bool))),
+                    inferred_cells=int(np.count_nonzero(aligned_elevation['inferred_mask'])))
+                surface_occupancy={'resolution':aligned_elevation['resolution'],
+                    'origin':[float(value) for value in aligned_elevation['origin']]+[0.],
+                    'frames':surface_occupancy_frames,'fused':surface_fused,
+                    'metadata':{**surface_fused['metadata'],'coordinate_frame':payload['metadata']['coordinate_frame'],
+                        'representation':'sparse_voxel_keys','occupied_only':True,'free_space_raytracing':False,
+                        'semantic_filtering':True,'frame_count':len(surface_occupancy_frames),
+                        'fusion_source':'aligned_elevation_fill_canonical_cells',
+                        'point_count':sum(record['point_count'] for record in surface_occupancy_frames),
+                        'voxel_count':surface_fused['voxel_count']}}
+                payload['surface_occupancy_grid']=surface_occupancy
+                payload['metadata']['surface_occupancy_grid']={key:surface_occupancy[key] for key in ('resolution','origin','metadata')}
+                payload['fused_surface_points']=elevation_surface_points(aligned_elevation['indices'],
+                    aligned_elevation['class_ids'],aligned_elevation['heights_scene'],
+                    aligned_elevation['resolution'],aligned_elevation['origin'],plane_ids)
+                save_surface_occupancy_grid(scene_dir,surface_occupancy)
+                manifest['surface_occupancy_grid']={'npz':'surface_occupancy_grid.npz',
+                    'metadata_file':'surface_occupancy_grid.json',
+                    **{key:surface_occupancy[key] for key in ('resolution','origin','metadata')},
+                    'fused':{key:surface_fused[key] for key in ('voxel_count','point_count')}}
                 payload['fused_surfaces']['elevation_fill']={str(cid):{'xyz':packed(vertices,'<f4'),'count':len(vertices)}
                     for cid in plane_ids for vertices in [sparse_elevation_cells_to_triangles(
                         aligned_elevation['indices'],aligned_elevation['class_ids'],aligned_elevation['heights_global'],cid,
@@ -606,6 +791,54 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
                 payload['metadata']['elevation_fill_lattice']={
                     'resolution_m':aligned_elevation['resolution'],'origin_scene':aligned_elevation['origin'],
                     'source':'occupancy_flat; original scene voxel XY lattice / 原占据铺平场景XY格网'}
+            object_templates={track_id:(local_xyz,local_labels)
+                              for track_id,local_xyz,local_labels in object_clouds.items()}
+            payload['object_pointclouds']=[
+                {'track_id':track_id,'points':{'xyz':packed(local_xyz,'<f4'),
+                    'labels':packed(local_labels,'u1'),'count':len(local_xyz)}}
+                for track_id,(local_xyz,local_labels) in object_templates.items()]
+            dynamic_occupancy=None
+            dynamic_ids=object_clouds.occupancy_class_ids(plane_ids)
+            if dynamic_ids:
+                dynamic_class_ids=sorted(dynamic_ids)
+
+                def dynamic_frame_clouds():
+                    for xyz_scene,labels in restored_object_frames(payload['frames'],object_templates):
+                        keep=np.isin(labels,dynamic_class_ids)
+                        yield xyz_scene[keep],labels[keep]
+
+                dynamic_occupancy=save_occupancy_grid(scene_dir,dynamic_frame_clouds(),
+                    resolution=occupancy_resolution,semantic=True,basename='dynamic_occupancy_grid',
+                    metadata={'coordinate_frame':payload['metadata']['coordinate_frame'],
+                              'semantic_source':'restored_track_pointclouds',
+                              'fusion_vote_source':'restored_track_point_counts',
+                              'source_class_ids':sorted(dynamic_ids)})
+                payload['dynamic_occupancy_grid']=dynamic_occupancy
+                manifest['dynamic_occupancy_grid']={
+                    'npz':'dynamic_occupancy_grid.npz','metadata_file':'dynamic_occupancy_grid.json',
+                    **{key:dynamic_occupancy[key] for key in ('resolution','origin','metadata')}}
+
+            densified_occupancy=save_densified_occupancy_grid(scene_dir,occupancy,plane_ids,
+                surface=payload.get('surface_occupancy_grid'),dynamic=dynamic_occupancy)
+            payload['densified_occupancy_grid']=densified_occupancy
+            manifest['densified_occupancy_grid']={
+                'npz':'densified_occupancy_grid.npz','metadata_file':'densified_occupancy_grid.json',
+                **{key:densified_occupancy[key] for key in ('resolution','origin','metadata')}}
+            payload['metadata']['object_pointclouds']={
+                'track_count':len(payload['object_pointclouds']),
+                'point_count':sum(item['points']['count'] for item in payload['object_pointclouds']),
+                'minimum_support':'strictly more than 50% of all LiDAR points inside the oriented box',
+                'labels_source':'filtered_labels',
+                'alignment':'local box center and orientation; no size normalization',
+                'source_frames':'all exported detections associated with each track, including later frames'}
+            payload['tracks']=tracker.tracks()
+            payload['metadata']['object_tracking']={
+                'method':'constant_velocity_kalman_hungarian',
+                'timestamp_source':'LIDAR_TOP',
+                'max_gap_s':MAX_GAP_SECONDS,
+                'track_count':len(payload['tracks']),
+                'tracks_file':'tracks.json'}
+            save_json(scene_dir/'tracks.json',{'scene':scene_name,'tracks':payload['tracks']})
             manifest['bev_map']=payload['bev_map']['metadata']
             encoded=json.dumps(payload,ensure_ascii=False,allow_nan=False,separators=(',',':')).replace('<','\\u003c')
             (scene_dir/'viewer.html').write_text(template.replace('__SCENE_DATA__',encoded),encoding='utf-8')
@@ -616,7 +849,9 @@ def export_scenes(input_dir: Path, output_dir: Path, dataset_dir: Path, scenes=N
         state['status']='completed'
     except BaseException as error:
         state.update(status='interrupted' if isinstance(error,KeyboardInterrupt) else 'failed',error=str(error));raise
-    finally:save_json(output/'run_config.json',state)
+    finally:
+        detector=None
+        save_json(output/'run_config.json',state)
     print(f'Scene timeline index: {output/"index.html"}',flush=True)
     return state
 
@@ -653,6 +888,11 @@ def parser():
     p.add_argument('--elevation-fill-max-distance',type=float,default=80.,help='Maximum elevation-fill projection distance, meters')
     p.add_argument('--occupancy-resolution',type=float,default=.5,help='3D occupancy voxel size in meters')
     p.add_argument('--classes-file',type=Path,default=ROOT/'tasks/nuscenes_sam3/config/six_classes.txt')
+    p.add_argument('--box-model-root',type=Path,default=DEFAULT_BOX_MODEL_ROOT,help='Standalone BEVFusionDet model directory')
+    p.add_argument('--box-checkpoint',type=Path,default=None,help='BEVFusion checkpoint; default MODEL_ROOT/data/checkpoints/bevfusion-det.pth')
+    p.add_argument('--box-config',type=Path,default=None,help='BEVFusion config; default MODEL_ROOT/config/convfuser.yaml')
+    p.add_argument('--box-score-threshold',type=float,default=.3,help='Minimum BEVFusion detection score')
+    p.add_argument('--box-backend',default='auto',help='BEVFusion runtime backend (auto by default)')
     add_filter_args(p)
     add_temporal_args(p)
     p.add_argument('--device',choices=('cuda','cpu'),default='cuda')
@@ -665,12 +905,15 @@ def main(argv=None):
     ensure_environment()
     filter_config=config_from_args(args)
     temporal_config=temporal_config_from_args(args)
+    box_options={'box_model_root':args.box_model_root,'box_checkpoint':args.box_checkpoint,
+                 'box_config':args.box_config,'box_score_threshold':args.box_score_threshold,
+                 'box_backend':args.box_backend,'box_device':args.device}
     if args.samples is not None and args.samples<0 or args.start_index<0:raise ValueError('samples/start-index must be nonnegative')
     output=(args.output_dir or ROOT/'outputs/nuscenes_scene_viewer'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')).resolve()
     if output.exists() and (not output.is_dir() or any(output.iterdir())):raise FileExistsError(output)
     if args.input_dir:
         if args.start_index:raise ValueError('Saved input exports all selected frames in timestamp order; use --samples to limit')
-        return 0 if export_scenes(args.input_dir,output,args.dataset_dir,args.scenes,args.samples or 0,max_edge=args.max_edge,map_resolution=args.map_resolution,plane_classes=args.plane_classes,point_filter=filter_config,bev_resolution=args.bev_resolution,bev_roi_size=args.bev_roi_size,compute_grid_projection=args.compute_grid_projection,grid_projection_samples=args.grid_projection_samples,grid_projection_max_distance=args.grid_projection_max_distance,occupancy_resolution=args.occupancy_resolution,version=args.version,temporal_relabel=temporal_config,compute_elevation_fill=args.compute_elevation_fill,elevation_fill_radius=args.elevation_fill_radius,elevation_fill_max_distance=args.elevation_fill_max_distance,compute_polygon=args.compute_polygon) else 1
+        return 0 if export_scenes(args.input_dir,output,args.dataset_dir,args.scenes,args.samples or 0,max_edge=args.max_edge,map_resolution=args.map_resolution,plane_classes=args.plane_classes,point_filter=filter_config,bev_resolution=args.bev_resolution,bev_roi_size=args.bev_roi_size,compute_grid_projection=args.compute_grid_projection,grid_projection_samples=args.grid_projection_samples,grid_projection_max_distance=args.grid_projection_max_distance,occupancy_resolution=args.occupancy_resolution,version=args.version,temporal_relabel=temporal_config,compute_elevation_fill=args.compute_elevation_fill,elevation_fill_radius=args.elevation_fill_radius,elevation_fill_max_distance=args.elevation_fill_max_distance,compute_polygon=args.compute_polygon,**box_options) else 1
     dataset=CameraFrames(args.dataset_dir,version=args.version)
     available=dataset.frames(args.split,args.scenes)
     if args.start_index>=len(available):raise ValueError('No selected frames')
@@ -697,7 +940,7 @@ def main(argv=None):
         for key in ('max_time_gap','depth_tolerance','depth_relative','pixel_radius','min_votes'):
             command+=['--temporal-'+key.replace('_','-'),str(temporal_config[key])]
     run_six(command)
-    export_scenes(segmentation,output/'scenes',args.dataset_dir,args.scenes,0,max_edge=args.max_edge,map_resolution=args.map_resolution,plane_classes=args.plane_classes,point_filter=filter_config,bev_resolution=args.bev_resolution,bev_roi_size=args.bev_roi_size,compute_grid_projection=args.compute_grid_projection,grid_projection_samples=args.grid_projection_samples,grid_projection_max_distance=args.grid_projection_max_distance,occupancy_resolution=args.occupancy_resolution,version=args.version,temporal_relabel=temporal_config,compute_elevation_fill=args.compute_elevation_fill,elevation_fill_radius=args.elevation_fill_radius,elevation_fill_max_distance=args.elevation_fill_max_distance,compute_polygon=args.compute_polygon)
+    export_scenes(segmentation,output/'scenes',args.dataset_dir,args.scenes,0,max_edge=args.max_edge,map_resolution=args.map_resolution,plane_classes=args.plane_classes,point_filter=filter_config,bev_resolution=args.bev_resolution,bev_roi_size=args.bev_roi_size,compute_grid_projection=args.compute_grid_projection,grid_projection_samples=args.grid_projection_samples,grid_projection_max_distance=args.grid_projection_max_distance,occupancy_resolution=args.occupancy_resolution,version=args.version,temporal_relabel=temporal_config,compute_elevation_fill=args.compute_elevation_fill,elevation_fill_radius=args.elevation_fill_radius,elevation_fill_max_distance=args.elevation_fill_max_distance,compute_polygon=args.compute_polygon,**box_options)
     print(f'Complete new run: {output/"scenes/index.html"}',flush=True)
     return 0
 

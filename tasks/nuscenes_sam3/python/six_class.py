@@ -245,8 +245,6 @@ def main(argv=None):
                 save_json(frame/'instance_merge.json',merged)
                 save_json(frame/'merged_instances.json',merged['instances'])
                 save_json(frame/'point_filter.json',{'metadata':clean['metadata'],'instances':clean['instances']})
-                from tasks.nuscenes_sam3.python.instance_boxes import save_instance_boxes
-                save_instance_boxes(frame/'instance_boxes.json',full['xyz'],merged['instances'],'native LIDAR_TOP XYZ, meters',surface_class_ids=plane_ids)
                 np.savez_compressed(frame/'points.npz',xyz=full['xyz'],**fused,camera_names=np.array([view['camera'] for view in frame_views]),
                                     filtered_prediction=clean['prediction'],filter_keep_mask=clean['keep_mask'],removed_point_indices=clean['removed_indices'])
                 save_frame_bev(frame,full['xyz'],fused['prediction'],fused['covered'],palette,args.bev_resolution,args.bev_roi_size,args.max_edge,names,plane_ids,clean["prediction"],compute_polygon=args.compute_polygon)
@@ -271,7 +269,7 @@ def main(argv=None):
                 torch.cuda.empty_cache()
         if not args.no_scene_viewer:
             from tasks.nuscenes_sam3.python.scene_export import export_scenes
-            export_scenes(output,output/'scenes',args.dataset_dir.resolve(),plane_classes=[names[cid] for cid in plane_ids],point_filter=filter_config,version=args.version,temporal_relabel=temporal_config,compute_polygon=args.compute_polygon)
+            export_scenes(output,output/'scenes',args.dataset_dir.resolve(),plane_classes=[names[cid] for cid in plane_ids],point_filter=filter_config,version=args.version,temporal_relabel=temporal_config,compute_polygon=args.compute_polygon,box_device=args.device)
         page(output,completed,names,plane_ids,compute_polygon=args.compute_polygon);run['status']='completed'
     except BaseException as error:
         run.update(status='interrupted' if isinstance(error,KeyboardInterrupt) else 'failed',error=str(error));raise

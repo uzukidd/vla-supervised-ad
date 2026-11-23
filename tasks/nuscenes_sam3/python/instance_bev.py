@@ -235,8 +235,6 @@ def main(argv=None) -> int:
                 camera_index=[view['camera'] for view in views].index(record['camera'])
                 filtered_camera_ids[camera_index,record['point_indices']]=record['global_instance_id']
             instances=filtered['instances']
-            from tasks.nuscenes_sam3.python.instance_boxes import save_instance_boxes
-            save_instance_boxes(frame_dir/'instance_boxes.json',xyz,instances,'native LIDAR_TOP XYZ, meters')
             np.savez_compressed(frame_dir / 'points.npz', xyz=xyz, raw_labels=full['raw_labels'],
                                 camera_instance_ids=point_camera_ids,filtered_camera_instance_ids=filtered_camera_ids, camera_names=np.array([view['camera'] for view in views]))
             hulls = save_hull_bev(frame_dir, xyz, instances, class_names, args.bev_resolution, args.bev_roi_size)
