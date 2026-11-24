@@ -220,6 +220,8 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+# Proposal
+drafts/
 # Local segmentation outputs
 outputs/
 output/

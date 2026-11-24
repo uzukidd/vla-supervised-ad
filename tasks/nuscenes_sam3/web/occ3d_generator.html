@@ -1,0 +1,933 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Occ3D 生成器</title>
+  <style>
+    :root {
+      --page: #f3f5f7;
+      --surface: #fff;
+      --ink: #192634;
+      --muted: #586879;
+      --line: #dbe2e9;
+      --brand: #116653;
+      --brand-hover: #0b5343;
+      --mint: #e7f4ee;
+      --dark: #192831;
+      --error: #9c302e;
+      --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+      font: 15px/1.5 "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--ink);
+      background: var(--page);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; }
+    [hidden] { display: none !important; }
+    a { color: var(--brand); }
+    button, input, select { font: inherit; }
+    button, select, summary { cursor: pointer; }
+    :focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; }
+    h1, h2, h3, p, dl, dd { margin: 0; }
+    h2 { font-size: 1.12rem; }
+    h3 { font-size: .95rem; }
+    code, .mono { font-family: var(--mono); }
+    .muted { color: var(--muted); }
+    .small { font-size: .84rem; }
+    .wrap { width: min(100% - 48px, 1320px); margin-inline: auto; }
+    .skip { position: absolute; inset: 12px auto auto 12px; transform: translateY(-160%); z-index: 2; padding: 9px 15px; background: var(--surface); }
+    .skip:focus { transform: none; }
+    .topbar { background: var(--dark); color: #edf5f4; }
+    .topbar .wrap { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 24px; min-height: 58px; padding-block: 8px; }
+    .identity, .topbar nav { display: flex; align-items: center; gap: 18px; }
+    .identity { gap: 10px; font-weight: 650; }
+    .identity span:last-child { color: #bbcdce; font-size: .79rem; padding-left: 10px; border-left: 1px solid #4f6669; }
+    .mark { display: grid; grid-template-columns: repeat(2, 7px); gap: 3px; }
+    .mark i { width: 7px; height: 7px; border-radius: 1px; background: #8ce0c0; }
+    .mark i:nth-child(2) { opacity: .42; }
+    .mark i:nth-child(3) { opacity: .72; }
+    .topbar a { color: #d4e5e4; text-decoration: none; font-size: .85rem; }
+    .topbar a:hover { color: #fff; text-decoration: underline; }
+    .topbar a:focus-visible { outline-color: #8ce0c0; }
+    .hero { display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; padding-block: 35px 26px; }
+    .hero h1 { font-size: clamp(1.85rem, 3.6vw, 2.65rem); line-height: 1.15; letter-spacing: -.035em; margin-bottom: 9px; }
+    .hero p { color: var(--muted); }
+    .connection { display: inline-flex; gap: 7px; align-items: center; flex: 0 0 auto; color: var(--muted); font-size: .82rem; padding: 7px 11px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); }
+    .connection::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #7c8997; }
+    .connection[data-state="online"]::before { background: #258369; }
+    .connection[data-state="offline"]::before { background: #bd4d46; }
+
+    .layout { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(300px, 1fr); gap: 22px; align-items: start; padding-bottom: 36px; }
+    .stack { display: grid; gap: 18px; min-width: 0; }
+    .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
+    .panel-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 9px 16px; padding: 16px 19px; border-bottom: 1px solid var(--line); }
+    .panel-body { padding: 17px 19px; }
+    .panel-foot { padding: 12px 19px; border-top: 1px solid var(--line); background: #f8fafb; }
+    .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .field { display: grid; align-content: start; gap: 5px; min-width: 0; font-size: .87rem; font-weight: 600; }
+    .field small { color: var(--muted); font-weight: 400; }
+    .control { width: 100%; min-width: 0; min-height: 38px; border: 1px solid #cbd5de; border-radius: 5px; padding: 7px 9px; color: var(--ink); background: var(--surface); }
+    .control::placeholder { color: #667586; }
+    .control:disabled { color: var(--muted); background: #f0f3f5; }
+    input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--brand); }
+    .button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 6px 12px; background: var(--surface); border: 1px solid #cbd5de; border-radius: 5px; color: var(--ink); text-decoration: none; font-size: .85rem; font-weight: 650; text-align: center; }
+    .button:hover:not(:disabled) { background: #f0f4f6; }
+    .button:disabled { cursor: not-allowed; color: #647384; background: #f0f3f5; border-color: #dae1e7; }
+    .button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+    .button.primary:hover:not(:disabled) { background: var(--brand-hover); }
+    .button.primary:disabled { background: #e8edf0; color: #5b6b7a; border-color: #e0e6eb; }
+    .button.danger { color: var(--error); }
+    .button.soft { color: var(--brand); background: var(--mint); border-color: #cee7dc; }
+    .full { width: 100%; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .message { margin-top: 10px; overflow-wrap: anywhere; }
+    .error { color: var(--error); }
+    .empty { padding: 18px 0; color: var(--muted); font-size: .89rem; }
+
+    .scene-tools { display: grid; grid-template-columns: minmax(138px, .64fr) minmax(0, 1fr); align-items: end; gap: 12px; }
+    .scene-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-block: 13px 8px; }
+    .scene-bar .button { min-height: 32px; }
+    .scene-list { max-height: 322px; overflow-y: auto; border-block: 1px solid var(--line); scrollbar-gutter: stable; }
+    .scene-list .empty { padding: 17px 10px; }
+    .scene-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px 11px; padding: 10px 9px; align-items: start; cursor: pointer; }
+    .scene-row + .scene-row { border-top: 1px solid #e9edf1; }
+    .scene-row:hover, .scene-row:has(:checked) { background: #eef7f3; }
+    .scene-row input { margin-top: 3px; }
+    .scene-row span { overflow-wrap: anywhere; }
+    .scene-row.unavailable { cursor: default; color: var(--muted); background: #f8fafb; }
+    .scene-copy { display: grid; gap: 2px; min-width: 0; }
+    .scene-name { font-size: .87rem; font-weight: 650; }
+    .scene-meta { text-align: right; white-space: nowrap; }
+    .summary { display: flex; flex-wrap: wrap; gap: 5px 20px; color: var(--muted); font-size: .86rem; }
+    .summary strong { color: var(--ink); font-variant-numeric: tabular-nums; }
+
+    .processing { border-top: 1px solid var(--line); margin-top: 17px; padding-top: 15px; display: grid; gap: 12px; }
+    .checks { display: flex; flex-wrap: wrap; gap: 9px 16px; }
+    .check { display: inline-flex; align-items: center; gap: 7px; min-height: 29px; font-size: .87rem; cursor: pointer; }
+    .class-list { display: grid; gap: 8px; margin-top: 10px; }
+    .class-row { display: grid; grid-template-columns: minmax(85px, 1fr) minmax(85px, 1fr) 49px minmax(128px, 1.65fr) auto; gap: 8px; align-items: end; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: #f8fafb; }
+    .class-row input[type="color"] { padding: 4px; }
+    .class-row .check { min-height: 38px; white-space: nowrap; }
+    .class-row .button { min-height: 38px; padding-inline: 8px; }
+
+    .monitor { border-top: 3px solid var(--brand); }
+    .monitor-body { display: grid; gap: 15px; }
+    .job-details { display: grid; gap: 9px; }
+    .job-title { display: grid; gap: 3px; }
+    .job-title .mono { overflow-wrap: anywhere; }
+    .job-metrics { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; font-variant-numeric: tabular-nums; }
+    progress { display: block; width: 100%; height: 10px; border: 0; border-radius: 4px; background: #e9eef1; accent-color: var(--brand); overflow: hidden; }
+    progress::-webkit-progress-bar { background: #e9eef1; }
+    progress::-webkit-progress-value { background: #2a896e; }
+    progress::-moz-progress-bar { background: #2a896e; }
+    .pill { display: inline-flex; align-items: center; align-self: start; border-radius: 4px; padding: 3px 8px; color: #415466; background: #ecf0f4; font-size: .76rem; font-weight: 650; white-space: nowrap; }
+    .pill[data-status="running"], .pill[data-status="completed"] { color: #116653; background: var(--mint); }
+    .pill[data-status="starting"], .pill[data-status="stopping"] { color: #745221; background: #f9efd9; }
+    .pill[data-status="failed"], .pill[data-status="interrupted"] { color: var(--error); background: #fbeceb; }
+    .job-facts { display: grid; gap: 6px; font-size: .83rem; }
+    .job-facts div { display: grid; grid-template-columns: 4.3em minmax(0, 1fr); gap: 6px; }
+    .job-facts dt { color: var(--muted); }
+    .job-facts dd, .root-path { overflow-wrap: anywhere; }
+    details { border-top: 1px solid var(--line); padding-top: 8px; }
+    details summary { font-size: .85rem; font-weight: 600; }
+    pre { max-height: 230px; overflow: auto; margin: 8px 0 0; padding: 10px; border-radius: 5px; background: var(--dark); color: #e4f2eb; font: .78rem/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+    .root-path { display: block; margin-top: 4px; }
+    .history-list { display: grid; max-height: 344px; overflow-y: auto; }
+    .history-list .empty { padding: 15px 19px; }
+    .history-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; width: 100%; padding: 10px 19px; border: 0; background: var(--surface); text-align: left; color: var(--ink); }
+    .history-row + .history-row { border-top: 1px solid #e9edf1; }
+    .history-row:focus-visible { outline-offset: -3px; }
+    .history-row:hover { background: #f4f8f8; }
+    .history-row[aria-pressed="true"] { background: #eef7f3; box-shadow: inset 3px 0 var(--brand); }
+    .history-label { display: grid; gap: 2px; font-size: .87rem; min-width: 0; }
+    .history-label .mono { overflow-wrap: anywhere; }
+
+    @media (max-width: 1050px) and (min-width: 821px), (max-width: 640px) {
+      .class-row { grid-template-columns: repeat(2, minmax(0, 1fr)) 49px; }
+      .class-prompt { grid-column: 1 / -1; }
+    }
+    @media (max-width: 820px) {
+      .layout { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media (max-width: 500px) {
+      .wrap { width: calc(100% - 24px); }
+      .hero { align-items: flex-start; flex-direction: column; gap: 12px; padding-block: 23px 19px; }
+      .layout { gap: 13px; }
+      .panel-head, .panel-body, .panel-foot, .history-row { padding-inline: 12px; }
+      .scene-tools { grid-template-columns: minmax(0, 1fr); }
+      .scene-row { grid-template-columns: auto minmax(0, 1fr); }
+      .scene-meta { grid-column: 2; text-align: left; white-space: normal; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#sceneTitle">跳到场景设置</a>
+  <header class="topbar">
+    <div class="wrap">
+      <div class="identity"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Occ3D <span>nuScenes</span></div>
+      <nav aria-label="页面导航"><a href="#sceneTitle">生成配置</a><a href="#taskTitle">任务状态</a><a href="#historyTitle">任务历史</a></nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="hero">
+      <div>
+        <h1>Occ3D 生成器</h1>
+        <p>从原始 nuScenes 场景生成三维占据预览，并将已完成的预览导出为数据集。</p>
+      </div>
+      <span class="connection" id="connection" role="status">正在连接</span>
+    </div>
+    <div class="panel panel-body error" id="bootError" hidden>
+      <p id="bootMessage" role="alert"></p>
+      <button class="button message" id="retryConfig" type="button">重新加载配置</button>
+    </div>
+
+    <div class="layout">
+      <form class="stack" id="workspace">
+        <section class="panel" aria-labelledby="sceneTitle">
+          <header class="panel-head"><h2 id="sceneTitle">输入场景</h2><span class="muted small" id="sceneCount"></span></header>
+          <div class="panel-body">
+            <div class="scene-tools">
+              <label class="field">数据集版本<select class="control mono" id="version" disabled></select></label>
+              <label class="field">搜索场景<input class="control" id="sceneSearch" type="search" placeholder="名称、描述或分组" autocomplete="off" disabled></label>
+            </div>
+            <div class="scene-bar">
+              <div class="actions">
+                <button class="button" id="selectVisible" type="button" disabled>选择匹配场景</button>
+                <button class="button" id="clearScenes" type="button" disabled>清空选择</button>
+              </div>
+              <button class="button" id="retryScenes" type="button" hidden>重试加载</button>
+            </div>
+            <div class="scene-list" id="sceneList" role="group" aria-label="场景列表" aria-busy="true">
+              <p class="empty">正在加载原始场景…</p>
+            </div>
+          </div>
+          <div class="panel-foot summary" aria-live="polite">
+            <span>已选 <strong id="selectedCount">0</strong> 个场景</span>
+            <span>共有 <strong id="totalFrames">0</strong> 帧</span>
+            <span>预计生成 <strong id="plannedFrames">0</strong> 帧</span>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="runtimeTitle">
+          <header class="panel-head"><h2 id="runtimeTitle">生成参数</h2></header>
+          <div class="panel-body">
+            <div class="fields">
+              <label class="field">输出帧数上限<input class="control mono" id="samples" type="number" min="0" step="1" value="1" required><small>0 输出全部剩余帧。静态融合使用对应场景的全部关键帧。</small></label>
+              <label class="field">起始帧偏移<input class="control mono" id="startIndex" type="number" min="0" step="1" value="0" required><small>从 0 计数，按场景名称排序后连续计数</small></label>
+              <label class="field">计算设备<select class="control" id="device"><option value="cuda">CUDA · GPU</option><option value="cpu">CPU</option></select></label>
+              
+              <label class="field">检测框后端<select class="control" id="boxBackend"><option value="auto">自动 · auto</option><option value="reference">参考实现 · reference</option><option value="cuda">CUDA · cuda</option><option value="compatible">兼容模式 · compatible</option></select></label>
+              <label class="field">检测框分数阈值<input class="control mono" id="boxScoreThreshold" type="number" min="0" max="1" step="any" value="0.3" required></label>
+            </div>
+            <div class="processing" aria-labelledby="gridTitle">
+              <h3 id="gridTitle">体素网格</h3>
+              <div class="fields">
+                <label class="field">X 下界（m）<input class="control mono" id="gridXMin" type="number" step="any" value="-40" required></label>
+                <label class="field">X 上界（m）<input class="control mono" id="gridXMax" type="number" step="any" value="40" required></label>
+                <label class="field">Y 下界（m）<input class="control mono" id="gridYMin" type="number" step="any" value="-40" required></label>
+                <label class="field">Y 上界（m）<input class="control mono" id="gridYMax" type="number" step="any" value="40" required></label>
+                <label class="field">Z 下界（m）<input class="control mono" id="gridZMin" type="number" step="any" value="-1" required></label>
+                <label class="field">Z 上界（m）<input class="control mono" id="gridZMax" type="number" step="any" value="5.4" required></label>
+                <label class="field">体素边长（m）<input class="control mono" id="voxelSize" type="number" step="any" value="0.4" required></label>
+              </div>
+              <p class="muted small" id="gridSummary" aria-live="polite"></p>
+            </div>
+            <div class="processing">
+              <h3>后处理</h3>
+              <div class="checks">
+                <label class="check"><input id="occlusion" type="checkbox" checked> 遮挡推理</label>
+                <label class="check"><input id="knn" type="checkbox"> KNN 填补</label>
+                <label class="check"><input id="refine" type="checkbox" aria-describedby="refineHelp"> 图像细化</label>
+              </div>
+              <p class="muted small" id="refineHelp">图像细化需要开启遮挡推理。</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="classesTitle">
+          <header class="panel-head"><h2 id="classesTitle">类别与提示词</h2><button class="button" id="addClass" type="button" disabled>＋ 添加类别</button></header>
+          <div class="panel-body">
+            <p class="muted small">使用英文类别名和提示词，可用 <code>|</code> 分隔多个提示词。</p>
+            <div class="class-list" id="classRows"></div>
+          </div>
+        </section>
+      </form>
+
+      <aside class="stack" aria-label="任务与导出">
+        <section class="panel monitor" aria-labelledby="taskTitle">
+          <header class="panel-head"><h2 id="taskTitle">任务状态</h2><span class="pill" id="runStatusText" role="status">未选择任务</span></header>
+          <div class="panel-body monitor-body">
+            <p class="muted small" id="runHint">勾选原始场景后即可生成预览。</p>
+            <div class="job-details" id="jobDetails" hidden>
+              <div class="job-title"><h3 id="jobKind"></h3><span class="muted small mono" id="jobId"></span></div>
+              <div class="job-metrics"><strong class="small" id="progressLabel"></strong><span class="muted small" id="elapsed"></span></div>
+              <progress id="progress" max="1" value="0" aria-label="任务进度"></progress>
+              <a class="button soft full" id="resultLink" target="_blank" rel="noopener" hidden></a>
+              <dl class="job-facts">
+                <div><dt>场景</dt><dd id="jobScenes"></dd></div>
+                <div id="outputRow" hidden><dt>输出目录</dt><dd class="mono" id="jobOutput"></dd></div>
+              </dl>
+              <p class="error small" id="runError" role="status" hidden></p>
+              <details id="logBlock" hidden><summary>任务日志</summary><pre id="jobLog" tabindex="0"></pre></details>
+            </div>
+            <div class="actions" id="runActions" hidden>
+              <button class="button" id="viewActive" type="button" hidden>查看运行中的任务</button>
+              <button class="button danger" id="stopRun" type="button" hidden>停止任务</button>
+            </div>
+            <div>
+              <button class="button primary full" id="startPreview" type="submit" form="workspace" disabled>生成 Occ3D 预览</button>
+              <p class="message small error" id="taskError" role="status" hidden></p>
+              <p class="message small error" id="pollError" role="status" hidden></p>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="exportTitle">
+          <header class="panel-head"><h2 id="exportTitle">导出数据集</h2></header>
+          <div class="panel-body">
+            <label class="field">预览来源<select class="control" id="exportSource" disabled><option value="">选择已完成的 Occ3D 预览</option></select></label>
+            <button class="button full message" id="exportRun" type="button" disabled>导出 Occ3D 数据集</button>
+            <p class="message small error" id="exportError" role="status" hidden></p>
+          </div>
+          <div class="panel-foot small muted" id="rootRow" hidden>数据集导出根目录<code class="root-path" id="exportRoot"></code></div>
+        </section>
+
+        <section class="panel" aria-labelledby="historyTitle">
+          <header class="panel-head"><h2 id="historyTitle">任务历史</h2><span class="muted small" id="historyCount"></span></header>
+          <div class="history-list" id="historyList"><p class="empty">正在加载任务历史…</p></div>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <script>
+    'use strict';
+
+    const $ = id => document.getElementById(id);
+    const activeStatuses = new Set(['starting', 'running', 'stopping']);
+    const runKinds = {occ3d_preview: 'Occ3D 预览', occ3d_export: 'Occ3D 数据集导出'};
+    const statusNames = {starting: '启动中', running: '运行中', stopping: '正在停止', completed: '已完成', failed: '失败', stopped: '已停止', interrupted: '已中断', queued: '排队中'};
+    const statusLabel = status => statusNames[status] || status || '未知';
+    const classColors = ['#428177', '#ad5e43', '#577fa5', '#9d6e9e', '#af883c', '#727c90'];
+    const numberFormat = new Intl.NumberFormat('zh-CN');
+    const state = {
+      boot: null, scenes: [], selected: new Set(), sceneLoading: true, sceneError: '', sceneRequest: 0,
+      runs: [], viewId: '', detail: null, exportSource: '', exportOptions: null,
+      historyKey: null, action: '', revision: 0, detailRequest: 0, timer: null, polling: false,
+    };
+
+    function element(tag, text, className) {
+      const node = document.createElement(tag);
+      if (text !== undefined) node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    }
+
+    function message(id, text) {
+      const node = $(id);
+      if (node.textContent !== text) node.textContent = text;
+      node.hidden = !text;
+    }
+
+    function connection(status, text) {
+      $('connection').dataset.state = status;
+      if ($('connection').textContent !== text) $('connection').textContent = text;
+    }
+
+    async function api(path, body) {
+      const options = {cache: 'no-store'};
+      if (body !== undefined) {
+        options.method = 'POST';
+        options.headers = {'Content-Type': 'application/json', 'X-Generator-Token': state.boot.token};
+        options.body = JSON.stringify(body);
+      }
+      const response = await fetch(path, options);
+      let payload;
+      try {
+        payload = await response.json();
+      } catch {
+        throw new Error(`接口未返回有效 JSON（HTTP ${response.status}）`);
+      }
+      if (!response.ok) throw new Error(payload?.error || `请求失败（HTTP ${response.status}）`);
+      return payload;
+    }
+
+    function isAvailable(scene) {
+      return scene.available !== false && Number(scene.frames) > 0;
+    }
+
+    function visibleScenes() {
+      const query = $('sceneSearch').value.trim().toLowerCase();
+      return state.scenes.filter(scene => [scene.name, scene.description, scene.split].some(
+        value => String(value ?? '').toLowerCase().includes(query),
+      ));
+    }
+
+    const gridFields = [...'XYZ'].map(axis => [`grid${axis}Min`, `grid${axis}Max`]);
+
+    function readGrid() {
+      const grid_lower = gridFields.map(([id]) => $(id).valueAsNumber);
+      const grid_upper = gridFields.map(([, id]) => $(id).valueAsNumber);
+      const voxel_size = $('voxelSize').valueAsNumber;
+      if (!Number.isFinite(voxel_size) || voxel_size <= 0) throw new Error('体素边长必须大于 0。');
+      const shape = grid_lower.map((lower, i) => {
+        const cells = (grid_upper[i] - lower) / voxel_size;
+        const rounded = Math.round(cells);
+        if (!Number.isFinite(cells) || rounded < 1 || Math.abs(cells - rounded) > 1e-8) {
+          throw new Error(`${'XYZ'[i]} 轴长度必须是体素边长的正整数倍。`);
+        }
+        if (rounded > state.boot?.grid_limits?.axis) throw new Error(`${'XYZ'[i]} 轴体素数超过上限。`);
+        return rounded;
+      });
+      const count = shape.reduce((total, cells) => total * cells, 1);
+      if (count > state.boot?.grid_limits?.voxels) throw new Error('每帧体素总数超过上限。');
+      return {grid_lower, grid_upper, voxel_size, shape, count};
+    }
+
+    function renderGridSummary() {
+      try {
+        const {shape, count} = readGrid();
+        $('gridSummary').textContent = `${shape.join(' × ')} · 每帧 ${count.toLocaleString()} 个体素`;
+      } catch (error) {
+        $('gridSummary').textContent = error.message;
+      }
+    }
+
+    function framePlan() {
+      const scenes = state.scenes.filter(scene => state.selected.has(scene.name) && isAvailable(scene));
+      const total = scenes.reduce((sum, scene) => sum + Number(scene.frames), 0);
+      const offset = $('startIndex').valueAsNumber;
+      const limit = $('samples').valueAsNumber;
+      const valid = Number.isSafeInteger(offset) && offset >= 0 && offset < total && Number.isSafeInteger(limit) && limit >= 0;
+      return {scenes, total, planned: valid ? Math.min(total - offset, limit || total) : 0};
+    }
+
+    function updateControls() {
+      const plan = framePlan();
+      if (state.boot && !state.sceneLoading && !state.sceneError) {
+        $('selectVisible').disabled = !visibleScenes().some(scene => isAvailable(scene) && !state.selected.has(scene.name));
+        $('clearScenes').disabled = !state.selected.size;
+      } else {
+        $('selectVisible').disabled = $('clearScenes').disabled = true;
+      }
+      for (const [id, count] of Object.entries({selectedCount: plan.scenes.length, totalFrames: plan.total, plannedFrames: plan.planned})) {
+        const text = numberFormat.format(count);
+        if ($(id).textContent !== text) $(id).textContent = text;
+      }
+      const active = state.runs.find(run => activeStatuses.has(run.status));
+      const locked = !state.boot || Boolean(state.action) || Boolean(active);
+      $('startPreview').disabled = locked || !plan.scenes.length || state.sceneLoading || !!state.sceneError;
+      $('startPreview').textContent = state.action === 'preview' ? '正在提交预览…' : '生成 Occ3D 预览';
+      $('exportRun').disabled = locked || !state.exportSource;
+      $('exportRun').textContent = state.action === 'export' ? '正在提交导出…' : '导出 Occ3D 数据集';
+      $('exportSource').disabled = !state.exportOptions?.length || !!state.action;
+      $('viewActive').hidden = !active || active.id === state.viewId;
+      const run = viewedRun();
+      $('stopRun').hidden = !run || !activeStatuses.has(run.status);
+      $('stopRun').disabled = !!state.action || run?.status !== 'running';
+      $('stopRun').textContent = state.action === 'stop' || run?.status === 'stopping' ? '正在停止…' : '停止任务';
+      $('runActions').hidden = $('stopRun').hidden && $('viewActive').hidden;
+    }
+
+    function renderScenes() {
+      const list = $('sceneList');
+      const scenes = visibleScenes();
+      list.setAttribute('aria-busy', String(state.sceneLoading));
+      $('sceneCount').textContent = state.sceneLoading || state.sceneError ? '' : `${scenes.length} / ${state.scenes.length} 个场景`;
+      $('retryScenes').hidden = !state.sceneError || !state.boot;
+      if (state.sceneLoading || state.sceneError || !scenes.length) {
+        const text = state.sceneLoading ? '正在加载原始场景…' : state.sceneError || '未找到匹配的场景。';
+        list.replaceChildren(element('p', text, state.sceneError ? 'empty error' : 'empty'));
+      } else {
+        const rows = document.createDocumentFragment();
+        for (const scene of scenes) {
+          const available = isAvailable(scene);
+          const row = element('label', undefined, available ? 'scene-row' : 'scene-row unavailable');
+          const check = element('input');
+          check.type = 'checkbox';
+          check.dataset.scene = scene.name;
+          check.setAttribute('aria-label', `选择 ${scene.name}`);
+          check.checked = state.selected.has(scene.name);
+          check.disabled = !available;
+          const copy = element('span', undefined, 'scene-copy');
+          copy.append(element('span', scene.name, 'scene-name mono'));
+          if (scene.description) copy.append(element('span', scene.description, 'muted small'));
+          if (!available) copy.append(element('span', scene.reason || '本地数据不完整', 'error small'));
+          const meta = [scene.split, `${numberFormat.format(scene.frames || 0)} 帧`].filter(Boolean).join(' · ');
+          row.append(check, copy, element('span', meta, 'scene-meta muted small'));
+          rows.append(row);
+        }
+        list.replaceChildren(rows);
+      }
+      updateControls();
+    }
+
+    async function loadScenes() {
+      const version = $('version').value;
+      const request = ++state.sceneRequest;
+      state.sceneLoading = true;
+      state.sceneError = '';
+      state.scenes = [];
+      state.selected.clear();
+      $('startIndex').value = 0;
+      $('sceneSearch').disabled = true;
+      message('taskError', '');
+      renderScenes();
+      try {
+        const data = await api(`/api/scenes?version=${encodeURIComponent(version)}`);
+        if (request !== state.sceneRequest) return;
+        if (!Array.isArray(data.scenes) || (data.version && data.version !== version)) throw new Error('接口返回的场景版本无效');
+        state.scenes = data.scenes;
+      } catch (error) {
+        if (request !== state.sceneRequest) return;
+        state.sceneError = `场景加载失败。${error.message}`;
+      } finally {
+        if (request === state.sceneRequest) {
+          state.sceneLoading = false;
+          $('sceneSearch').disabled = !!state.sceneError;
+          renderScenes();
+        }
+      }
+    }
+
+    function addClass(row = {}, focus = false) {
+      const rows = $('classRows');
+      if (rows.children.length >= 254) return;
+      const card = element('div', undefined, 'class-row');
+      function field(key, label, settings, className = '') {
+        const wrapper = element('label', label, `field ${className}`.trim());
+        const input = element('input', undefined, 'control');
+        Object.assign(input, settings, {name: key});
+        wrapper.append(input);
+        card.append(wrapper);
+        return input;
+      }
+      const name = field('name', '类别名', {value: row.name || '', required: true, maxLength: 64, spellcheck: false});
+      field('display_name', '显示名', {value: row.display_name || '', maxLength: 128});
+      const color = /^#[0-9a-f]{6}$/i.test(row.color) ? row.color : classColors[rows.children.length % classColors.length];
+      field('color', '颜色', {type: 'color', value: color});
+      const prompts = Array.isArray(row.prompts) ? row.prompts.join(' | ') : row.prompts || '';
+      field('prompts', '提示词', {value: prompts, required: true, maxLength: 4000, spellcheck: false}, 'class-prompt');
+      const remove = element('button', '移除', 'button danger');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', row.name ? `移除类别 ${row.name}` : '移除此类别');
+      remove.addEventListener('click', () => {
+        const next = card.nextElementSibling || card.previousElementSibling;
+        card.remove();
+        $('addClass').disabled = false;
+        (next?.querySelector('[name="name"]') || $('addClass')).focus();
+      });
+      card.append(remove);
+      rows.append(card);
+      $('addClass').disabled = rows.children.length >= 254;
+      if (focus) name.focus();
+    }
+
+    function readClasses() {
+      const rows = [...$('classRows').children];
+      if (!rows.length) throw new Error('请添加至少一个类别。');
+      const seen = new Set();
+      const classes = rows.map(row => {
+        const value = key => row.querySelector(`[name="${key}"]`).value.trim();
+        const name = value('name');
+        const displayName = value('display_name');
+        const prompts = value('prompts');
+        const normalized = name.toLowerCase();
+        if (!/^[a-z][a-z0-9_.-]{0,63}$/i.test(name) || ['unassigned', 'unlabeled', 'ignore'].includes(normalized)) {
+          throw new Error(`类别名“${name}”无效。请使用以英文字母开头的类别名，避免使用保留名称。`);
+        }
+        if (seen.has(normalized)) throw new Error(`类别名“${name}”重复。`);
+        if (/[#=\r\n]/.test(prompts) || prompts.split('|').some(part => !part.trim())) {
+          throw new Error(`类别“${name}”的提示词格式无效。请填写提示词，用 | 分隔，避免使用 # 或 =。`);
+        }
+        seen.add(normalized);
+        return {name, display_name: displayName, color: value('color'), prompts};
+      });
+      return classes;
+    }
+
+    function setDefaults(defaults, occ3dDefaults) {
+      $('samples').value = defaults.samples ?? 1;
+      $('startIndex').value = defaults.start_index ?? 0;
+      $('device').value = defaults.device ?? 'cuda';
+      $('boxBackend').value = defaults.box_backend ?? 'auto';
+      $('boxScoreThreshold').value = defaults.box_score_threshold ?? 0.3;
+      const processing = {...occ3dDefaults, ...defaults};
+      $('occlusion').checked = processing.occlusion ?? true;
+      $('knn').checked = processing.knn ?? false;
+      $('refine').checked = processing.refine ?? false;
+      syncRefinement();
+    }
+
+    function syncRefinement() {
+      $('refine').disabled = !$('occlusion').checked;
+      if ($('refine').disabled) $('refine').checked = false;
+    }
+
+    function runSummary() {
+      return state.runs.find(run => run.id === state.viewId);
+    }
+
+    function viewedRun() {
+      const summary = runSummary();
+      if (state.detail?.id !== state.viewId) return summary;
+      return {...state.detail, ...summary};
+    }
+
+    function elapsedTime(seconds) {
+      const total = Math.floor(Number(seconds));
+      if (seconds == null || !Number.isFinite(total) || total < 0) return '耗时 —';
+      const hours = Math.floor(total / 3600);
+      const minutes = Math.floor(total / 60) % 60;
+      return `耗时 ${hours ? `${hours} 小时 ` : ''}${minutes ? `${minutes} 分 ` : ''}${total % 60} 秒`;
+    }
+
+    function resultHref(value) {
+      if (!value) return '';
+      try {
+        const url = new URL(value, location.href);
+        if (url.origin === location.origin && (url.protocol === 'https:' || url.protocol === 'http:')) return url.href;
+      } catch {
+        return '';
+      }
+      return '';
+    }
+
+    function renderRun() {
+      const run = viewedRun();
+      const active = state.runs.some(item => activeStatuses.has(item.status));
+      const status = $('runStatusText');
+      const label = run ? statusLabel(run.status) : active ? '有任务运行中' : '未选择任务';
+      if (status.textContent !== label) status.textContent = label;
+      status.dataset.status = run?.status || (active ? 'running' : '');
+      $('jobDetails').hidden = !run;
+      $('runHint').hidden = !!run;
+      $('runHint').textContent = active ? '可查看运行中的任务，或从历史中选择一项。' : '勾选原始场景后即可生成预览。';
+      if (run) {
+        $('jobKind').textContent = runKinds[run.kind];
+        $('jobId').textContent = run.id;
+        const current = Math.max(0, Number(run.progress?.current) || 0);
+        const total = Math.max(0, Number(run.progress?.total) || 0);
+        const unit = {frame: '帧', frames: '帧', scenes: '个场景', samples: '帧'}[run.progress?.unit] || run.progress?.unit || '帧';
+        $('progressLabel').textContent = `${numberFormat.format(current)} / ${total ? numberFormat.format(total) : '—'} ${unit}`;
+        $('elapsed').textContent = elapsedTime(run.elapsed_seconds);
+        $('progress').max = total || 1;
+        $('progress').value = total ? Math.min(total, current) : 0;
+        const result = resultHref(run.result_url);
+        const link = $('resultLink');
+        link.hidden = run.status !== 'completed' || !result;
+        if (result) link.href = result;
+        else link.removeAttribute('href');
+        link.textContent = run.kind === 'occ3d_preview' ? '打开体素预览 ↗' : '查看导出报告 ↗';
+        $('jobScenes').textContent = run.scenes?.length ? run.scenes.join('、') : '—';
+        $('outputRow').hidden = !run.output_dir;
+        $('jobOutput').textContent = run.output_dir || '';
+        message('runError', run.error || '');
+        const log = Array.isArray(run.log_tail) ? run.log_tail.join('\n') : run.log_tail || '';
+        $('logBlock').hidden = !log;
+        if ($('jobLog').textContent !== log) $('jobLog').textContent = log;
+      }
+      updateControls();
+    }
+
+    function renderHistory() {
+      const history = $('historyList');
+      $('historyCount').textContent = `${state.runs.length} 项`;
+      const key = JSON.stringify(state.runs.map(run => [run.id, run.kind, run.status]));
+      if (state.historyKey === key) {
+        for (const row of history.querySelectorAll('[data-run]')) row.setAttribute('aria-pressed', String(row.dataset.run === state.viewId));
+        return;
+      }
+      state.historyKey = key;
+      const focusId = history.contains(document.activeElement) ? document.activeElement.dataset.run : '';
+      if (!state.runs.length) {
+        history.replaceChildren(element('p', '暂无 Occ3D 任务。', 'empty'));
+        return;
+      }
+      const rows = document.createDocumentFragment();
+      let focusTarget;
+      for (const run of state.runs) {
+        const row = element('button', undefined, 'history-row');
+        row.type = 'button';
+        row.dataset.run = run.id;
+        row.setAttribute('aria-pressed', String(run.id === state.viewId));
+        if (run.id === focusId) focusTarget = row;
+        const label = element('span', undefined, 'history-label');
+        label.append(element('strong', runKinds[run.kind]), element('span', run.id, 'mono muted small'));
+        const status = element('span', statusLabel(run.status), 'pill');
+        status.dataset.status = run.status;
+        row.append(label, status);
+        rows.append(row);
+      }
+      history.replaceChildren(rows);
+      focusTarget?.focus({preventScroll: true});
+    }
+
+    function renderExportSources() {
+      const previews = state.runs.filter(run => run.kind === 'occ3d_preview' && run.status === 'completed');
+      const ids = previews.map(run => run.id);
+      if (!ids.includes(state.exportSource)) state.exportSource = '';
+      if (JSON.stringify(ids) !== JSON.stringify(state.exportOptions)) {
+        state.exportOptions = ids;
+        const placeholder = element('option', '选择已完成的 Occ3D 预览');
+        placeholder.value = '';
+        const options = previews.map(run => {
+          const firstScene = run.scenes?.[0];
+          const count = run.scenes?.length || 0;
+          const suffix = firstScene ? ` · ${firstScene}${count > 1 ? ` 等 ${count} 个场景` : ''}` : '';
+          const option = element('option', run.id + suffix);
+          option.value = run.id;
+          return option;
+        });
+        $('exportSource').replaceChildren(placeholder, ...options);
+      }
+      $('exportSource').value = state.exportSource;
+    }
+
+    function renderRuns() {
+      renderHistory();
+      renderExportSources();
+      renderRun();
+    }
+
+    function setRuns(runs) {
+      if (!Array.isArray(runs)) throw new Error('接口未返回任务列表');
+      state.runs = runs.filter(run => run?.id && Object.hasOwn(runKinds, run.kind));
+      if (state.viewId && !runSummary()) {
+        state.viewId = '';
+        state.detail = null;
+      }
+      renderRuns();
+    }
+
+    function upsertRun(run) {
+      if (!run?.id || !Object.hasOwn(runKinds, run.kind)) throw new Error('接口未返回有效的 Occ3D 任务');
+      const index = state.runs.findIndex(item => item.id === run.id);
+      if (index === -1) state.runs.unshift(run);
+      else state.runs[index] = {...state.runs[index], ...run};
+    }
+
+    async function loadRun(id) {
+      const revision = state.revision;
+      const request = ++state.detailRequest;
+      const isCurrent = () => state.viewId === id && revision === state.revision && request === state.detailRequest;
+      try {
+        const run = await api(`/api/runs/${encodeURIComponent(id)}`);
+        if (!isCurrent()) return;
+        upsertRun(run);
+        state.detail = run;
+        renderRuns();
+      } catch (error) {
+        if (isCurrent()) throw error;
+      }
+    }
+
+    async function viewRun(id, selectExportSource = false) {
+      const run = state.runs.find(item => item.id === id);
+      if (!run) return;
+      if (state.viewId !== id) {
+        state.viewId = id;
+        state.detail = null;
+      }
+      if (selectExportSource && run.kind === 'occ3d_preview' && run.status === 'completed') state.exportSource = id;
+      message('taskError', '');
+      renderRuns();
+      try {
+        await loadRun(id);
+      } catch (error) {
+        message('taskError', `任务详情加载失败。${error.message}`);
+      }
+    }
+
+    function schedulePoll() {
+      clearTimeout(state.timer);
+      if (state.boot && !document.hidden) state.timer = setTimeout(poll, 1500);
+    }
+
+    async function poll() {
+      if (!state.boot || state.polling || document.hidden) return;
+      if (state.action) {
+        schedulePoll();
+        return;
+      }
+      state.polling = true;
+      const revision = state.revision;
+      try {
+        const data = await api('/api/state');
+        if (revision !== state.revision) return;
+        setRuns(data.runs);
+        connection('online', '服务已连接');
+        if (state.viewId) await loadRun(state.viewId);
+        if (revision === state.revision) message('pollError', '');
+      } catch (error) {
+        if (revision === state.revision) {
+          connection('offline', '同步暂时失败');
+          message('pollError', `状态同步失败，正在重试。${error.message}`);
+        }
+      } finally {
+        state.polling = false;
+        schedulePoll();
+      }
+    }
+
+    async function submitRun(action, path, body, errorTarget) {
+      if (state.action) return;
+      state.action = action;
+      state.revision++;
+      message(errorTarget, '');
+      updateControls();
+      try {
+        const run = await api(path, body);
+        upsertRun(run);
+        if (action !== 'stop' || state.viewId === run.id) {
+          state.viewId = run.id;
+          state.detail = run;
+        }
+        if (action === 'preview' && run.status === 'completed') state.exportSource = run.id;
+        renderRuns();
+      } catch (error) {
+        message(errorTarget, error.message);
+      } finally {
+        state.action = '';
+        updateControls();
+        schedulePoll();
+      }
+    }
+
+    async function boot() {
+      $('bootError').hidden = true;
+      state.sceneLoading = true;
+      state.sceneError = '';
+      connection('', '正在连接');
+      renderScenes();
+      try {
+        const config = await api('/api/config');
+        if (config.generator_kind !== 'occ3d' || !config.defaults_grid) {
+          throw new Error('当前服务版本未加载新网格设置。请重启独立 Occ3D 生成器并刷新页面。');
+        }
+        if (!Array.isArray(config.scenes) || !Array.isArray(config.classes) || !Array.isArray(config.versions) ||
+            !Array.isArray(config.runs) || typeof config.token !== 'string' || !config.versions.includes(config.version)) {
+          throw new Error('接口未返回完整的 Occ3D 配置');
+        }
+        const versionOptions = config.versions.map(version => {
+          const option = element('option', version);
+          option.value = version;
+          return option;
+        });
+        $('version').replaceChildren(...versionOptions);
+        $('version').value = config.version;
+        state.scenes = config.scenes;
+        state.selected.clear();
+        setDefaults(config.defaults || {}, config.occ3d_defaults || {});
+        $('classRows').replaceChildren();
+        config.classes.forEach(row => addClass(row));
+        $('addClass').disabled = config.classes.length >= 254;
+        $('exportRoot').textContent = config.occ3d_dataset_root || '';
+        $('rootRow').hidden = !config.occ3d_dataset_root;
+        const grid = config.defaults_grid;
+        for (const [i, [min, max]] of gridFields.entries()) {
+          $(min).value = grid.lower[i];
+          $(max).value = grid.upper[i];
+        }
+        $('voxelSize').value = grid.resolution;
+        state.boot = config;
+        renderGridSummary();
+        state.sceneLoading = false;
+        $('version').disabled = false;
+        $('sceneSearch').disabled = false;
+        setRuns(config.runs);
+        renderScenes();
+        connection('online', '服务已连接');
+        schedulePoll();
+      } catch (error) {
+        state.sceneLoading = false;
+        state.sceneError = '场景列表暂不可用。';
+        renderScenes();
+        connection('offline', '连接失败');
+        $('bootError').hidden = false;
+        $('bootMessage').textContent = `配置加载失败。${error.message}`;
+        $('historyList').replaceChildren(element('p', '任务历史暂不可用。', 'empty'));
+      }
+    }
+
+    $('workspace').addEventListener('submit', event => {
+      event.preventDefault();
+      if ($('startPreview').disabled) return;
+      try {
+        const {scenes, planned} = framePlan();
+        if (!planned) throw new Error('请检查帧数与起始偏移。起始偏移必须小于所选场景的总帧数。');
+        const classes = readClasses();
+        const {grid_lower, grid_upper, voxel_size} = readGrid();
+        submitRun('preview', '/api/start', {
+          version: $('version').value,
+          scenes: scenes.map(scene => scene.name),
+          samples: $('samples').valueAsNumber,
+          start_index: $('startIndex').valueAsNumber,
+          classes,
+          device: $('device').value,
+          box_score_threshold: $('boxScoreThreshold').valueAsNumber,
+          box_backend: $('boxBackend').value,
+          grid_lower, grid_upper, voxel_size,
+          
+          occlusion: $('occlusion').checked,
+          knn: $('knn').checked,
+          refine: $('refine').checked,
+        }, 'taskError');
+      } catch (error) {
+        message('taskError', error.message);
+      }
+    });
+    $('version').addEventListener('change', loadScenes);
+    $('retryScenes').addEventListener('click', loadScenes);
+    $('retryConfig').addEventListener('click', boot);
+    $('sceneSearch').addEventListener('input', renderScenes);
+    $('sceneList').addEventListener('change', event => {
+      const {scene} = event.target.dataset;
+      if (!scene) return;
+      if (event.target.checked) state.selected.add(scene);
+      else state.selected.delete(scene);
+      updateControls();
+    });
+    $('selectVisible').addEventListener('click', () => {
+      for (const scene of visibleScenes()) if (isAvailable(scene)) state.selected.add(scene.name);
+      renderScenes();
+    });
+    $('clearScenes').addEventListener('click', () => {
+      state.selected.clear();
+      renderScenes();
+    });
+    for (const id of [...gridFields.flat(), 'voxelSize']) $(id).addEventListener('input', renderGridSummary);
+    $('samples').addEventListener('input', updateControls);
+    $('startIndex').addEventListener('input', updateControls);
+    $('occlusion').addEventListener('change', syncRefinement);
+    $('addClass').addEventListener('click', () => addClass({}, true));
+    $('historyList').addEventListener('click', event => {
+      const row = event.target.closest('[data-run]');
+      if (row) viewRun(row.dataset.run, true);
+    });
+    $('viewActive').addEventListener('click', () => {
+      const active = state.runs.find(run => activeStatuses.has(run.status));
+      if (active) viewRun(active.id);
+    });
+    $('exportSource').addEventListener('change', () => {
+      state.exportSource = $('exportSource').value;
+      message('exportError', '');
+      updateControls();
+    });
+    $('exportRun').addEventListener('click', () => {
+      if (state.exportSource) submitRun('export', '/api/export-occ3d-dataset', {source_run_id: state.exportSource}, 'exportError');
+    });
+    $('stopRun').addEventListener('click', () => {
+      if (state.viewId) submitRun('stop', `/api/runs/${encodeURIComponent(state.viewId)}/stop`, {}, 'taskError');
+    });
+    document.addEventListener('visibilitychange', () => {
+      clearTimeout(state.timer);
+      if (!document.hidden) poll();
+    });
+    boot();
+  </script>
+</body>
+</html>

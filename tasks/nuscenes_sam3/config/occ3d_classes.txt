@@ -1,0 +1,13 @@
+# SAM3 prompts for the standalone Occ3D generator.
+sidewalk = sidewalk | pedestrian pavement
+road = road | paved street
+other_flat = flat paved area | parking lot pavement
+terrain = grassy ground | bare soil
+vegetation = tree | bush | shrub
+manmade = building | fence | wall | pole
+barrier = road barrier | concrete traffic barrier
+traffic_cone = traffic cone
+pedestrian = person on foot | pedestrian
+vehicle = car | truck | bus | trailer | construction vehicle
+bike = bicycle | motorcycle
+rider = person riding a bicycle | person riding a motorcycle

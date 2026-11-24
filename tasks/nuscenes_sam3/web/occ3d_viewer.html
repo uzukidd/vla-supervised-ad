@@ -1,0 +1,853 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Occ3D Viewer · nuScenes</title>
+<style>
+:root {
+  color-scheme: dark;
+  --page: #10161e;
+  --panel: #171f2a;
+  --inset: #111923;
+  --line: #2d3b4b;
+  --ink: #eef4fb;
+  --muted: #a1b2c4;
+  --accent: #71dfc5;
+  --mono: ui-monospace, Consolas, monospace;
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); background: var(--page); }
+[hidden] { display: none !important; }
+.shell { width: min(1320px, calc(100% - 48px)); margin: 0 auto; }
+.masthead { background: #141c26; border-bottom: 1px solid var(--line); }
+.masthead .shell { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 19px 0; }
+.brand { display: flex; align-items: center; gap: 13px; }
+.brand-mark { display: grid; grid-template-columns: repeat(2, 7px); gap: 3px; padding: 9px; border: 1px solid #3c786f; border-radius: 9px; background: #1d3938; }
+.brand-mark i { width: 7px; height: 7px; border-radius: 1px; background: var(--accent); }
+.brand-mark i:nth-child(2) { opacity: .46; }
+.brand-mark i:nth-child(3) { opacity: .72; }
+h1, h2, p, dl, dd, figure { margin: 0; }
+h1 { font-size: 21px; line-height: 1.2; letter-spacing: -.025em; }
+h2 { font-size: 15px; line-height: 1.35; font-weight: 650; }
+.muted, .field-label, .caption { color: var(--muted); }
+.caption { font-size: 12px; }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+main { padding: 22px 0 40px; }
+.panel { border: 1px solid var(--line); border-radius: 13px; background: var(--panel); }
+.controls { padding: 15px 17px; display: grid; grid-template-columns: 1.1fr 1.7fr 1.1fr 1.1fr; gap: 12px 18px; }
+.field { min-width: 0; }
+.field-label { display: block; margin-bottom: 5px; font-size: 12px; font-weight: 600; }
+.frame-controls { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 5px; }
+button, select { min-height: 37px; border: 1px solid #3c4a5a; border-radius: 6px; padding: 5px 9px; font: inherit; color: var(--ink); background: var(--inset); }
+select { width: 100%; text-overflow: ellipsis; }
+button, select, input[type="checkbox"], input[type="range"] { cursor: pointer; }
+button:hover:not(:disabled), select:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled, select:disabled, input:disabled { cursor: default; opacity: .55; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.frame-meta { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(286px, .42fr); align-items: start; gap: 16px; margin-top: 16px; }
+.plot { padding: 17px; }
+.panel-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 5px 16px; }
+.view-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
+.view-toolbar button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+.view-toolbar button { min-height: 32px; }
+.orbit-wrap { align-self: stretch; width: 100%; min-width: 0; }
+.plot-area.orbit-active { padding: 0; }
+#orbit { width: 100%; height: clamp(320px, 55vh, 650px); outline: none; cursor: grab; touch-action: none; }
+#orbit:active { cursor: grabbing; }
+.legend input { width: 13px; height: 13px; }
+.legend .class-toggle { display: inline-flex; align-items: center; gap: 6px; }
+.slice-control { margin-top: 15px; }
+.slice-control label { display: flex; justify-content: space-between; gap: 10px; }
+.slice-control output { color: var(--ink); font-weight: 500; }
+input[type="range"] { display: block; width: 100%; margin: 0; accent-color: var(--accent); }
+.plot-area { display: grid; place-items: center; min-height: 290px; margin-top: 15px; padding: 28px 25px; border: 1px solid var(--line); border-radius: 8px; background: #0c131c; }
+.map { position: relative; width: min(100%, var(--map-limit, 530px)); }
+canvas { display: block; width: 100%; height: auto; image-rendering: pixelated; border-radius: 1px; outline: 1px solid #475568; cursor: crosshair; }
+.axis { position: absolute; color: var(--muted); font: 11px var(--mono); pointer-events: none; }
+.axis.top, .axis.bottom { left: 50%; transform: translateX(-50%); }
+.axis.left, .axis.right { top: 50%; transform: translateY(-50%); }
+.axis.top { bottom: calc(100% + 7px); }
+.axis.bottom { top: calc(100% + 7px); }
+.axis.left { right: calc(100% + 5px); }
+.axis.right { left: calc(100% + 5px); }
+.cursor { display: block; position: absolute; pointer-events: none; transform: translate(-50%, -50%); width: 13px; height: 13px; border: 1px solid white; box-shadow: 0 0 0 1px #0b121b; border-radius: 2px; }
+.empty { align-self: center; display: grid; justify-items: center; gap: 10px; padding: 18px; text-align: center; color: var(--muted); overflow-wrap: anywhere; }
+.inspection { min-height: 70px; padding-top: 11px; }
+.inspection strong { display: flex; gap: 7px; align-items: center; margin-bottom: 2px; }
+.inspection output { display: block; }
+.sidebar { display: grid; gap: 16px; }
+.sidebar > section { padding: 15px; }
+.stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 11px 0; }
+.stats > div { min-width: 0; padding: 6px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--inset); }
+.stats dt { color: var(--muted); font-size: 11px; }
+.stats dd { font: 650 16px/1.45 var(--mono); }
+#countObserved { color: var(--accent); }
+.checks { display: flex; flex-wrap: wrap; gap: 5px 14px; margin-top: 10px; }
+.checks label { display: flex; align-items: center; gap: 5px; }
+input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
+.legend { list-style: none; margin: 10px 0 0; padding: 0; }
+.legend li { display: grid; grid-template-columns: 11px minmax(0, 1fr) auto; gap: 7px; align-items: center; padding: 2px 0; font-size: 12px; }
+.legend li.zero { color: var(--muted); }
+.legend .name { overflow-wrap: anywhere; }
+.swatch { width: 11px; height: 11px; border: 1px solid #c1cfdb4d; border-radius: 3px; flex: 0 0 auto; }
+.cameras { margin-top: 16px; padding: 16px; }
+.camera-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 11px; }
+.camera { padding: 0; text-align: left; overflow: hidden; min-width: 0; }
+.camera img, .camera-empty { display: block; width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #0c131c; }
+.camera-empty { display: grid; place-items: center; }
+.camera-tag { display: block; overflow-wrap: anywhere; padding: 5px 7px; }
+.camera-dialog { width: min(1200px, calc(100% - 26px)); max-width: none; max-height: calc(100% - 26px); padding: 13px; color: var(--ink); }
+.camera-dialog::backdrop { background: #090e15df; }
+.camera-dialog .panel-heading { align-items: center; margin-bottom: 8px; }
+.camera-dialog img { display: block; width: 100%; max-height: calc(100vh - 110px); object-fit: contain; }
+@media (max-width: 860px) {
+  .shell { width: calc(100% - 28px); }
+  .controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .layout { grid-template-columns: 1fr; }
+  .sidebar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 500px) {
+  .shell { width: calc(100% - 20px); }
+  .controls, .plot { padding: 12px; }
+  .sidebar { grid-template-columns: 1fr; }
+  .camera-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+</style>
+</head>
+<body>
+<header class="masthead">
+  <div class="shell">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <div><h1>Occ3D Viewer</h1><p class="caption">nuScenes occupancy preview</p></div>
+    </div>
+    <p id="grid-meta" class="caption mono"></p>
+  </div>
+</header>
+<main class="shell">
+  <section class="panel controls" aria-label="Frame and view controls">
+    <div class="field">
+      <label for="scene" class="field-label">Scene</label>
+      <select id="scene" disabled></select>
+    </div>
+    <div class="field">
+      <label for="frame" class="field-label">Frame</label>
+      <div class="frame-controls">
+        <button id="prev" type="button" title="Previous frame" aria-label="Previous frame" disabled>←</button>
+        <select id="frame" disabled></select>
+        <button id="next" type="button" title="Next frame" aria-label="Next frame" disabled>→</button>
+      </div>
+    </div>
+    <div class="field">
+      <label for="mask" class="field-label">Visibility mask</label>
+      <select id="mask">
+        <option value="union">Camera ∪ LiDAR</option>
+        <option value="camera">Camera only</option>
+        <option value="lidar">LiDAR only</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="stage" class="field-label">Refinement</label>
+      <select id="stage" disabled>
+        <option value="after">Exported</option>
+        <option value="before">Before refinement</option>
+      </select>
+    </div>
+    <p id="frame-meta" class="frame-meta caption mono" aria-live="polite"></p>
+  </section>
+
+  <div class="layout">
+    <section class="panel plot" aria-labelledby="plot-heading">
+      <div class="panel-heading">
+        <h2 id="plot-heading">Top-down semantic slice</h2>
+        <span id="slice-dimensions" class="caption mono"></span>
+      </div>
+      <div class="view-toolbar" aria-label="Viewport mode / 视图模式">
+        <button id="slice-view" type="button" aria-pressed="true">切片 / Slice</button>
+        <button id="orbit-view" type="button" aria-pressed="false">3D 体素 / Voxels</button>
+        <button id="orbit-reset" type="button" hidden>重置视角 / Reset</button>
+        <button id="orbit-top" type="button" hidden>俯视 / Top</button>
+
+        <label id="object-box-option" hidden><input id="show-object-boxes" type="checkbox"> 检测框 / Boxes</label>
+        <label id="object-track-option" hidden><input id="show-object-tracks" type="checkbox"> 追踪轨迹 / Tracks</label>
+      </div>
+      <div class="slice-control" id="slice-control">
+        <label class="field-label" for="height">Height <output id="height-value" class="mono" for="height">—</output></label>
+        <input id="height" type="range" min="0" max="0" step="1" disabled>
+      </div>
+      <div class="plot-area" id="plot-area">
+        <div id="map" class="map" hidden>
+          <span class="axis top" aria-hidden="true">+X</span>
+          <span class="axis left" aria-hidden="true">+Y</span>
+          <canvas id="slice" tabindex="0" aria-label="Occupancy slice, X increases up and Y increases left" aria-describedby="inspect-hint"></canvas>
+          <span class="axis right" aria-hidden="true">−Y</span>
+          <span class="axis bottom" aria-hidden="true">−X</span>
+          <span id="cursor" class="cursor" hidden aria-hidden="true"></span>
+        </div>
+        <div id="orbit-wrap" class="orbit-wrap" hidden>
+          <canvas id="orbit" aria-label="Interactive 3D occupancy / 交互式三维占据"></canvas>
+        </div>
+        <div id="empty" class="empty">
+          <span id="status" role="status">Opening preview…</span>
+          <button id="retry" type="button" hidden>Retry frame</button>
+        </div>
+      </div>
+      <p id="orbit-hint" class="inspection caption" hidden>拖动旋转 · 右键或 Shift 拖动平移 · 滚轮缩放 / Drag to orbit · Right or Shift drag to pan · Scroll to zoom</p>
+      <p id="orbit-count" class="caption mono" role="status" hidden></p>
+      <div class="inspection" id="slice-inspection">
+        <p id="inspect-hint" class="caption">Point to a voxel, or focus the slice and use arrow keys to inspect it.</p>
+        <div id="voxel-details" hidden>
+          <strong><span class="swatch" id="voxel-swatch" aria-hidden="true"></span><span id="voxel-name"></span></strong>
+          <output class="mono caption" id="voxel-position"></output>
+          <output class="caption" id="voxel-status"></output>
+        </div>
+      </div>
+    </section>
+
+    <aside class="sidebar" aria-label="Slice statistics and legend">
+      <section class="panel" aria-labelledby="stats-heading">
+        <h2 id="stats-heading">Slice statistics</h2>
+        <dl class="stats">
+          <div><dt>Observed</dt><dd id="countObserved">—</dd></div>
+          <div><dt>Occupied</dt><dd id="countOccupied">—</dd></div>
+          <div><dt>Free</dt><dd id="countFree">—</dd></div>
+          <div><dt>Unknown</dt><dd id="countUnknown">—</dd></div>
+          <div><dt>Blank</dt><dd id="countBlank">—</dd></div>
+        </dl>
+        <p id="legacy-unknown-note" class="caption" hidden>旧预览仅能识别曾被至少一路传感器观测到的占据格。 / This saved preview has limited unknown coverage.</p>
+        <p id="changed" class="caption mono" hidden></p>
+        <div class="checks">
+          <label><input id="show-free" type="checkbox" checked>Show free</label>
+          <label><input id="show-unknown" type="checkbox" checked>Show unknown</label>
+        </div>
+      </section>
+      <section class="panel" aria-labelledby="legend-heading">
+        <div class="panel-heading"><h2 id="legend-heading">Semantic legend</h2><span class="caption">Voxel count</span></div>
+        <ul id="legend" class="legend"></ul>
+      </section>
+    </aside>
+  </div>
+
+  <section id="cameras" class="panel cameras" aria-labelledby="camera-heading" hidden>
+    <div class="panel-heading">
+      <h2 id="camera-heading">Camera views</h2>
+      <label class="caption"><input id="camera-overlay" type="checkbox" disabled> Show SAM3 overlays</label>
+      <span id="camera-count" class="caption mono"></span>
+    </div>
+    <div id="camera-grid" class="camera-grid"></div>
+  </section>
+</main>
+<dialog id="camera-dialog" class="panel camera-dialog" aria-labelledby="camera-title">
+  <div class="panel-heading">
+    <h2 id="camera-title">Camera view</h2>
+    <label class="caption"><input id="camera-overlay-dialog" type="checkbox" disabled> Show SAM3 overlays</label>
+    <form method="dialog"><button type="submit" autofocus>Close</button></form>
+  </div>
+  <img id="camera-full" alt="">
+</dialog>
+<script>
+__OCC3D_RENDERER__
+</script>
+<script>
+'use strict';
+
+function openPreview(data) {
+  const { grid, classes, frames } = data;
+  const [nx, ny, nz] = grid.shape;
+  const { lower, resolution } = grid;
+  if (![nx, ny, nz].every(size => Number.isSafeInteger(size) && size > 0)
+      || lower.length !== 3 || !lower.every(Number.isFinite)
+      || !Number.isFinite(resolution) || resolution <= 0 || classes.length !== 18) {
+    throw new Error('Invalid Occ3D grid or class manifest.');
+  }
+
+  const $ = id => document.getElementById(id);
+  const sceneSelect = $('scene');
+  const frameSelect = $('frame');
+  const maskSelect = $('mask');
+  const stageSelect = $('stage');
+  const previousButton = $('prev');
+  const nextButton = $('next');
+  const height = $('height');
+  const showFree = $('show-free');
+  const showUnknown = $('show-unknown');
+  const showObjectBoxes = $('show-object-boxes');
+  const showObjectTracks = $('show-object-tracks');
+  const noObjectLines = new Float32Array(0);
+  const boxEdges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+  let objectLines = null;
+  const map = $('map');
+  const canvas = $('slice');
+  const cursor = $('cursor');
+  const cameraDialog = $('camera-dialog');
+  const cameraFull = $('camera-full');
+  const cameraOverlayControls = [$('camera-overlay'), $('camera-overlay-dialog')];
+  const cameraThumbnails = [];
+  let activeCamera = null;
+  let cameraOverlayAvailable = false;
+  let showCameraOverlays = false;
+  const retry = $('retry');
+  const ctx = canvas.getContext('2d');
+  const formatCount = new Intl.NumberFormat('en-US');
+  const formatMeters = new Intl.NumberFormat('en-US', { maximumFractionDigits: 5 });
+  const voxelCount = nx * ny * nz;
+  const sliceCount = nx * ny;
+  const free = 17;
+  const unknown = OCC3D_UNKNOWN;
+  const blank = OCC3D_BLANK;
+  const unknownPattern = 'repeating-linear-gradient(135deg, #263345 0 3px, #344458 3px 5px)';
+  const defaultColors = [
+    '#a9adc4', '#f6b95b', '#f4d76b', '#ec9e67', '#69b7ff', '#d89563',
+    '#c6a0ef', '#f382a5', '#f9ee95', '#8d91f1', '#55cde4', '#8e749f',
+    '#827c9b', '#ce9bb5', '#8c9b58', '#9ca89d', '#55bc85', '#1a514a',
+  ];
+  const colors = [...(data.colors ?? defaultColors), '#263345'];
+  const rgb = colors.map(color => [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16)));
+  const emptyColor = [13, 20, 29];
+  const dimmedColors = [...rgb, [112, 134, 158]].map(color =>
+    color.map((value, channel) => Math.round(emptyColor[channel] * .55 + value * .45)),
+  );
+  const names = [...classes, 'Unknown'];
+  const maskNames = { union: 'Camera ∪ LiDAR', camera: 'Camera', lidar: 'LiDAR' };
+  const cameraOrder = ['CAM_FRONT_LEFT', 'CAM_FRONT', 'CAM_FRONT_RIGHT', 'CAM_BACK_LEFT', 'CAM_BACK', 'CAM_BACK_RIGHT'];
+  const scenes = new Map();
+  const cache = new Map();
+  const legend = [];
+  const enabledClasses = new Set(classes.slice(0, free).keys());
+  const orbitCanvas = $('orbit');
+  let orbitView = null;
+  let viewMode = 'slice';
+  const zeroHeight = Math.max(0, Math.min(nz - 1, Math.floor(-lower[2] / resolution)));
+  let sceneFrames = [];
+  let frameIndex = -1;
+  let frameData = null;
+  let activeRequest = null;
+  let inspected = null;
+  let counts = null;
+
+  canvas.width = ny;
+  canvas.height = nx;
+  const image = ctx.createImageData(ny, nx);
+  map.style.setProperty('--map-limit', `min(610px, max(270px, 56vh) * ${ny / nx})`);
+  height.max = nz - 1;
+  height.value = zeroHeight;
+  $('grid-meta').textContent = `${nx} × ${ny} × ${nz} · ${formatMeters.format(resolution)} m`;
+  $('slice-dimensions').textContent = `${formatMeters.format(nx * resolution)} m X × ${formatMeters.format(ny * resolution)} m Y`;
+
+  for (const id of [unknown, free, ...classes.slice(0, free).keys()]) {
+    const row = document.createElement('li');
+    const swatch = document.createElement('span');
+    const name = document.createElement('span');
+    const tally = document.createElement('span');
+    swatch.className = 'swatch';
+    swatch.style.background = id === unknown ? unknownPattern : colors[id];
+    swatch.setAttribute('aria-hidden', 'true');
+    name.className = 'name';
+    name.textContent = id === unknown ? names[id] : `${names[id].replaceAll('_', ' ')} · ${id}`;
+    tally.className = 'mono';
+    if (id < free) {
+      const label = document.createElement('label');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.id = `class-visible-${id}`;
+      checkbox.checked = true;
+      checkbox.setAttribute('aria-label', `Show ${names[id]}`);
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) enabledClasses.add(id);
+        else enabledClasses.delete(id);
+        renderFrame();
+      });
+      label.className = 'class-toggle';
+      label.htmlFor = checkbox.id;
+      label.append(swatch, name);
+      row.append(checkbox, label, tally);
+    } else {
+      row.append(swatch, name, tally);
+    }
+    $('legend').append(row);
+    legend[id] = { row, tally };
+  }
+
+  frames.forEach(({ scene }, index) => {
+    if (!scenes.has(scene)) scenes.set(scene, []);
+    scenes.get(scene).push(index);
+  });
+  for (const scene of scenes.keys()) sceneSelect.add(new Option(scene, scene));
+
+  function updateHeight() {
+    const z = Number(height.value);
+    const start = lower[2] + z * resolution;
+    const end = start + resolution;
+    $('height-value').textContent = `Layer ${z + 1}/${nz} · ${formatMeters.format(start)} to ${formatMeters.format(end)} m`;
+  }
+
+  const colorClass = occ3dVoxelClass;
+
+  function displayedVolume() {
+    return stageSelect.value === 'before' ? frameData.before : frameData;
+  }
+
+  function setView(mode) {
+    if (mode === 'orbit' && !orbitView) {
+      try {
+        orbitView = createOcc3DView(orbitCanvas, [nx, ny, nz], lower, resolution, rgb);
+        if (!orbitView) throw new Error('WebGL instancing unavailable');
+      } catch (error) {
+        $('orbit-view').disabled = true;
+        $('orbit-view').title = error.message;
+        $('orbit-count').hidden = false;
+        $('orbit-count').textContent = `3D 视图不可用 / 3D unavailable: ${error.message}`;
+        return;
+      }
+    }
+    viewMode = mode;
+    const is3d = mode === 'orbit';
+    $('slice-view').setAttribute('aria-pressed', String(!is3d));
+    $('orbit-view').setAttribute('aria-pressed', String(is3d));
+    for (const id of ['orbit-reset', 'orbit-top', 'orbit-hint']) $(id).hidden = !is3d;
+    $('slice-control').hidden = is3d;
+    $('object-box-option').hidden = !is3d;
+    $('object-track-option').hidden = !is3d;
+    $('slice-inspection').hidden = is3d;
+    $('plot-heading').textContent = is3d ? '3D semantic occupancy / 三维语义占据' : 'Top-down semantic slice';
+    $('orbit-count').hidden = !is3d || !frameData;
+    if (frameData) renderFrame();
+  }
+
+  function renderObjectOverlays() {
+    if (viewMode !== 'orbit' || !orbitView || !frameData) return;
+    const frame = frames[frameIndex];
+    const sceneTracks = data.tracks_by_scene?.[frame.scene];
+    showObjectBoxes.disabled = !Array.isArray(frame.boxes);
+    showObjectTracks.disabled = !Array.isArray(sceneTracks) || !frame.scene_to_ego;
+    if (objectLines?.frame !== frame) {
+      const boxes = [];
+      for (const box of frame.boxes ?? []) {
+        const corners = box.corners_ego;
+        for (const [a, b] of boxEdges) boxes.push(...corners[a], ...corners[b]);
+      }
+      const tracks = [];
+      if (!showObjectTracks.disabled) {
+        const toEgo = ([x, y, z]) => frame.scene_to_ego.map(
+          ([a, b, c, d]) => a * x + b * y + c * z + d,
+        );
+        for (const track of sceneTracks) {
+          let previous = null;
+          for (const observation of track.observations) {
+            if (observation.lidar_timestamp_us > frame.timestamp_us) break;
+            const point = toEgo(observation.center_scene);
+            if (previous) tracks.push(...previous, ...point);
+            previous = point;
+          }
+        }
+      }
+      objectLines = {frame, boxes: new Float32Array(boxes), tracks: new Float32Array(tracks)};
+    }
+    orbitView.setObjectLines(showObjectBoxes.checked ? objectLines.boxes : noObjectLines,
+      showObjectTracks.checked ? objectLines.tracks : noObjectLines);
+  }
+
+  function renderFrame() {
+    $('legacy-unknown-note').hidden = !frameData || Boolean(displayedVolume().occupied_mask);
+    if (!frameData) return;
+    const is3d = viewMode === 'orbit';
+    $('plot-area').classList.toggle('orbit-active', is3d);
+    $('orbit-wrap').hidden = !is3d;
+    map.hidden = is3d;
+    if (!is3d) {
+      $('stats-heading').textContent = 'Slice statistics';
+      renderSlice();
+      return;
+    }
+    $('stats-heading').textContent = 'Volume statistics / 体素统计';
+    const { shown, total } = orbitView.update(displayedVolume(), maskSelect.value,
+      showFree.checked, showUnknown.checked, enabledClasses);
+    renderObjectOverlays();
+    $('orbit-count').hidden = false;
+    $('orbit-count').textContent = shown === total
+      ? `显示 ${formatCount.format(shown)} 个体素 / Visible voxels`
+      : `显示 ${formatCount.format(shown)} / ${formatCount.format(total)} 个体素（抽样显示 / Sampled for display）`;
+    const volume = displayedVolume();
+    counts = new Uint32Array(blank + 1);
+    for (let i = 0; i < voxelCount; i++) counts[colorClass(volume, i, maskSelect.value)]++;
+    updateStats(null, voxelCount);
+  }
+
+  function renderSlice() {
+    updateHeight();
+    if (!frameData) return;
+    const volume = displayedVolume();
+    const { before } = frameData;
+    const z = Number(height.value);
+    const mask = maskSelect.value;
+    const pixels = image.data;
+    counts = new Uint32Array(blank + 1);
+    let changed = 0;
+    for (let row = 0; row < nx; row++) {
+      const x = nx - 1 - row;
+      for (let col = 0; col < ny; col++) {
+        const y = ny - 1 - col;
+        // The payload is an XYZ C array: Z is contiguous, then Y, then X.
+        const offset = (x * ny + y) * nz + z;
+        const id = colorClass(volume, offset, mask);
+        counts[id]++;
+        if (before && colorClass(before, offset, mask) !== colorClass(frameData, offset, mask)) changed++;
+        let color = rgb[id];
+        if (id === blank) {
+          color = emptyColor;
+        } else if (id === unknown) {
+          const semantic = occ3dOccupiedSemantic(volume, offset);
+          color = showUnknown.checked && (semantic === null || enabledClasses.has(semantic))
+            ? dimmedColors[semantic ?? blank] : emptyColor;
+        } else if (id === free ? !showFree.checked : !enabledClasses.has(id)) {
+          color = emptyColor;
+        }
+        const pixel = (row * ny + col) * 4;
+        pixels[pixel] = color[0];
+        pixels[pixel + 1] = color[1];
+        pixels[pixel + 2] = color[2];
+        pixels[pixel + 3] = 255;
+      }
+    }
+    ctx.putImageData(image, 0, 0);
+    updateStats(before ? changed : null);
+    updateInspection();
+  }
+
+  function updateStats(changed = null, total = sliceCount) {
+    const observed = counts ? total - counts[unknown] - counts[blank] : 0;
+    const coverage = Math.round(100 * observed / total);
+    $('countObserved').textContent = counts ? `${coverage}%` : '—';
+    $('countObserved').title = counts ? `${formatCount.format(observed)} of ${formatCount.format(total)} voxels` : '';
+    $('countOccupied').textContent = counts ? formatCount.format(observed - counts[free]) : '—';
+    $('countFree').textContent = counts ? formatCount.format(counts[free]) : '—';
+    $('countUnknown').textContent = counts ? formatCount.format(counts[unknown]) : '—';
+    $('countBlank').textContent = counts ? formatCount.format(counts[blank]) : '—';
+    $('changed').hidden = changed === null;
+    if (changed !== null) $('changed').textContent = `${formatCount.format(changed)} voxels changed by refinement`;
+    legend.forEach(({ row, tally }, id) => {
+      const count = counts?.[id];
+      row.classList.toggle('zero', !count);
+      tally.textContent = count === undefined ? '—' : formatCount.format(count);
+    });
+  }
+
+  function updateInspection() {
+    const visible = Boolean(frameData && inspected);
+    cursor.hidden = !visible;
+    $('inspect-hint').hidden = visible;
+    $('voxel-details').hidden = !visible;
+    if (!visible) return;
+    const { row, col } = inspected;
+    const x = nx - 1 - row;
+    const y = ny - 1 - col;
+    const z = Number(height.value);
+    const volume = displayedVolume();
+    const offset = (x * ny + y) * nz + z;
+
+    const camera = volume.mask_camera[offset] !== 0;
+    const lidar = volume.mask_lidar[offset] !== 0;
+    const mask = maskSelect.value;
+    const id = colorClass(volume, offset, mask);
+    const semantic = id === unknown ? occ3dOccupiedSemantic(volume, offset) : id;
+    const hidden = id === unknown
+      ? !showUnknown.checked || (semantic !== null && !enabledClasses.has(semantic))
+      : id === free ? !showFree.checked : !enabledClasses.has(id);
+    const center = [x, y, z].map((index, axis) => formatMeters.format(lower[axis] + (index + .5) * resolution));
+    cursor.style.left = `${100 * (col + .5) / ny}%`;
+    cursor.style.top = `${100 * (row + .5) / nx}%`;
+    $('voxel-swatch').style.background = id === blank ? '#0d141d' : id === unknown
+      ? `rgb(${dimmedColors[semantic ?? blank].join(',')})` : colors[id];
+    $('voxel-name').textContent = id === blank ? 'Blank' : semantic === null ? names[unknown]
+      : `${names[semantic].replaceAll('_', ' ')} · ID ${semantic}`;
+    $('voxel-position').textContent = `[${x}, ${y}, ${z}] · (${center.join(', ')}) m center`;
+    let state = 'Occupied';
+    if (id === free) state = 'Free';
+    if (id === unknown) state = `Occupied without ${maskNames[mask]} visibility`;
+    if (id === blank) state = 'Blank in selected view';
+    $('voxel-status').textContent = `${state} · Camera ${camera ? 'yes' : 'no'} · LiDAR ${lidar ? 'yes' : 'no'}${hidden ? ' · Hidden' : ''}`;
+  }
+
+  function inspectPointer(event) {
+    const rect = canvas.getBoundingClientRect();
+    const col = Math.max(0, Math.min(ny - 1, Math.floor((event.clientX - rect.left) / rect.width * ny)));
+    const row = Math.max(0, Math.min(nx - 1, Math.floor((event.clientY - rect.top) / rect.height * nx)));
+    inspected = { row, col };
+    updateInspection();
+  }
+
+  function showMessage(message, canRetry = false) {
+    orbitView?.setObjectLines(noObjectLines, noObjectLines);
+    map.hidden = true;
+    $('orbit-wrap').hidden = true;
+    $('orbit-count').hidden = true;
+    $('plot-area').classList.remove('orbit-active');
+    $('empty').hidden = false;
+    $('status').textContent = message;
+    retry.hidden = !canRetry;
+  }
+
+  function showFrame(volume) {
+    frameData = volume;
+    stageSelect.disabled = !volume.before;
+    if (!volume.before) stageSelect.value = 'after';
+    height.disabled = nz < 2;
+    $('empty').hidden = true;
+    renderFrame();
+  }
+
+  function decodeVolume(raw) {
+    const volume = {};
+    const fields = ['semantics', 'mask_lidar', 'mask_camera'];
+    if (Object.hasOwn(raw ?? {}, 'occupied_mask')) fields.push('occupied_mask');
+    if (Object.hasOwn(raw ?? {}, 'occupied_semantics')) fields.push('occupied_semantics');
+    for (const key of fields) {
+      if (typeof raw?.[key] !== 'string') throw new Error(`Missing ${key}.`);
+      const decoded = atob(raw[key]);
+      if (decoded.length !== voxelCount) throw new Error(`Wrong ${key} size (${decoded.length}, expected ${voxelCount}).`);
+      const bytes = new Uint8Array(voxelCount);
+      for (let i = 0; i < voxelCount; i++) bytes[i] = decoded.charCodeAt(i);
+      volume[key] = bytes;
+    }
+    return volume;
+  }
+
+  function cancelRequest() {
+    const request = activeRequest;
+    activeRequest = null;
+    if (!request) return;
+    clearTimeout(request.timer);
+    request.script.onload = request.script.onerror = null;
+    request.script.remove();
+  }
+
+  window.__occ3dFrame = (index, payload) => {
+    // A removed script can still execute. Match the executing element as well as the frame index.
+    if (activeRequest?.script === document.currentScript && activeRequest.index === index) {
+      activeRequest.payload = payload;
+    }
+  };
+
+  function loadFrame(index) {
+    cancelRequest();
+    frameData = null;
+    counts = null;
+    $('legacy-unknown-note').hidden = true;
+    inspected = null;
+    stageSelect.disabled = true;
+    height.disabled = true;
+    updateStats();
+    updateInspection();
+    if (cache.has(index)) {
+      const cached = cache.get(index);
+      cache.delete(index);
+      cache.set(index, cached);
+      showFrame(cached);
+      return;
+    }
+
+    showMessage('Loading frame…');
+    const script = document.createElement('script');
+    const request = { index, script, payload: null, timer: null };
+    activeRequest = request;
+    const fail = reason => {
+      if (activeRequest !== request) return;
+      cancelRequest();
+      showMessage(`Could not load frame ${frames[index].token}. ${reason}`, true);
+    };
+    script.onload = () => {
+      if (activeRequest !== request) return;
+      let volume;
+      try {
+        if (!request.payload) throw new Error('The payload did not register this frame.');
+        volume = decodeVolume(request.payload);
+        if (request.payload.before != null) volume.before = decodeVolume(request.payload.before);
+      } catch (error) {
+        fail(error.message);
+        return;
+      }
+      cancelRequest();
+      cache.set(index, volume);
+      if (cache.size > 3) cache.delete(cache.keys().next().value);
+      showFrame(volume);
+    };
+    script.onerror = () => fail(`Check the relative file ${frames[index].data_src}.`);
+    script.async = true;
+    script.src = frames[index].data_src;
+    request.timer = setTimeout(() => fail('The frame script timed out.'), 15000);
+    document.head.append(script);
+  }
+
+  function updateCameraImage(img, camera) {
+    const src = (showCameraOverlays && camera.overlay_src) || camera.src;
+    if (img.getAttribute('src') === src) return false;
+    img.src = src;
+    return true;
+  }
+
+  function fallBackToOriginal(img, camera) {
+    if (camera.overlay_src && camera.overlay_src !== camera.src && img.getAttribute('src') === camera.overlay_src) {
+      img.src = camera.src;
+      return true;
+    }
+    return false;
+  }
+
+  function syncCameraOverlays() {
+    for (const control of cameraOverlayControls) {
+      control.checked = cameraOverlayAvailable && showCameraOverlays;
+      control.disabled = !cameraOverlayAvailable;
+    }
+    for (const update of cameraThumbnails) update();
+    if (activeCamera) updateCameraImage(cameraFull, activeCamera);
+  }
+
+  function renderCameras(cameras) {
+    if (cameraDialog.open) cameraDialog.close();
+    activeCamera = null;
+    const entries = (cameras ?? []).filter(camera => camera?.src);
+    const grid = $('camera-grid');
+    grid.replaceChildren();
+    cameraThumbnails.length = 0;
+    cameraOverlayAvailable = entries.some(camera => camera.overlay_src);
+    $('cameras').hidden = entries.length === 0;
+    $('camera-count').textContent = `${entries.length} camera${entries.length === 1 ? '' : 's'}`;
+    const cameraRank = channel => {
+      const index = cameraOrder.indexOf(channel);
+      return index < 0 ? cameraOrder.length : index;
+    };
+    entries.sort((a, b) => cameraRank(a.channel) - cameraRank(b.channel));
+    for (const camera of entries) {
+      const button = document.createElement('button');
+      const img = document.createElement('img');
+      const fallback = document.createElement('span');
+      const text = document.createElement('span');
+      const title = camera.channel.replace(/^CAM_/, '').replaceAll('_', ' ');
+      button.type = 'button';
+      button.className = 'camera';
+      img.alt = '';
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      fallback.className = 'camera-empty caption';
+      fallback.textContent = 'Image unavailable';
+      fallback.hidden = true;
+      img.addEventListener('error', () => {
+        if (fallBackToOriginal(img, camera)) return;
+        img.hidden = true;
+        fallback.hidden = false;
+        button.disabled = true;
+      });
+      cameraThumbnails.push(() => {
+        if (!updateCameraImage(img, camera)) return;
+        img.hidden = false;
+        fallback.hidden = true;
+        button.disabled = false;
+      });
+      text.className = 'camera-tag mono caption';
+      text.textContent = title;
+      button.append(img, fallback, text);
+      button.addEventListener('click', () => {
+        activeCamera = camera;
+        $('camera-title').textContent = title;
+        cameraFull.alt = `${title} camera image`;
+        updateCameraImage(cameraFull, activeCamera);
+        cameraDialog.showModal();
+      });
+      grid.append(button);
+    }
+    syncCameraOverlays();
+  }
+
+  function selectFrame(position) {
+    frameIndex = sceneFrames[position];
+    frameSelect.selectedIndex = position;
+    previousButton.disabled = position === 0;
+    nextButton.disabled = position === sceneFrames.length - 1;
+    const frame = frames[frameIndex];
+    $('frame-meta').textContent = `${position + 1}/${sceneFrames.length} · ${frame.token} · ${frame.timestamp_us} μs`;
+    renderCameras(frame.cameras);
+    loadFrame(frameIndex);
+  }
+
+  function selectScene() {
+    sceneFrames = scenes.get(sceneSelect.value);
+    frameSelect.replaceChildren();
+    sceneFrames.forEach((index, position) => {
+      frameSelect.add(new Option(`${position + 1}. ${frames[index].token}`, String(index)));
+    });
+    frameSelect.disabled = false;
+    selectFrame(0);
+  }
+
+  sceneSelect.addEventListener('change', selectScene);
+  frameSelect.addEventListener('change', () => selectFrame(frameSelect.selectedIndex));
+  previousButton.addEventListener('click', () => selectFrame(frameSelect.selectedIndex - 1));
+  nextButton.addEventListener('click', () => selectFrame(frameSelect.selectedIndex + 1));
+  retry.addEventListener('click', () => loadFrame(frameIndex));
+  height.addEventListener('input', renderSlice);
+  for (const control of [stageSelect, maskSelect, showFree, showUnknown]) control.addEventListener('change', renderFrame);
+  for (const control of [showObjectBoxes, showObjectTracks]) control.addEventListener('change', renderObjectOverlays);
+  $('slice-view').addEventListener('click', () => setView('slice'));
+  $('orbit-view').addEventListener('click', () => setView('orbit'));
+  $('orbit-reset').addEventListener('click', () => orbitView?.reset());
+  $('orbit-top').addEventListener('click', () => orbitView?.top());
+  canvas.addEventListener('pointermove', inspectPointer);
+  canvas.addEventListener('pointerdown', inspectPointer);
+  canvas.addEventListener('pointerleave', () => {
+    if (document.activeElement !== canvas) inspected = null;
+    updateInspection();
+  });
+  canvas.addEventListener('focus', () => {
+    if (!inspected) inspected = { row: Math.floor(nx / 2), col: Math.floor(ny / 2) };
+    updateInspection();
+  });
+  canvas.addEventListener('blur', () => {
+    inspected = null;
+    updateInspection();
+  });
+  canvas.addEventListener('keydown', event => {
+    const direction = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[event.key];
+    if (!direction || !inspected) return;
+    event.preventDefault();
+    inspected.row = Math.max(0, Math.min(nx - 1, inspected.row + direction[0]));
+    inspected.col = Math.max(0, Math.min(ny - 1, inspected.col + direction[1]));
+    updateInspection();
+  });
+  for (const control of cameraOverlayControls) {
+    control.addEventListener('change', () => {
+      showCameraOverlays = control.checked;
+      syncCameraOverlays();
+    });
+  }
+  cameraFull.addEventListener('error', () => {
+    if (activeCamera) fallBackToOriginal(cameraFull, activeCamera);
+  });
+  cameraDialog.addEventListener('close', () => {
+    if (cameraDialog.open) return;
+    activeCamera = null;
+    cameraFull.removeAttribute('src');
+  });
+
+  updateHeight();
+  updateStats();
+  if (scenes.size) {
+    sceneSelect.disabled = false;
+    selectScene();
+  } else {
+    showMessage('This preview contains no frames.');
+  }
+}
+
+try {
+  const DATA=__OCC3D_DATA__;
+  openPreview(DATA);
+} catch (error) {
+  document.getElementById('status').textContent = error instanceof ReferenceError && error.message.includes('is not defined')
+    ? 'Open the HTML file produced by the Occ3D exporter.' : `Could not open preview. ${error.message}`;
+}
+</script>
+</body>
+</html>

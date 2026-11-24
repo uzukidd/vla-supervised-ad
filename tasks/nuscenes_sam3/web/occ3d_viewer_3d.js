@@ -1,0 +1,481 @@
+const OCC3D_UNKNOWN = 18;
+const OCC3D_BLANK = 19;
+
+function occ3dVoxelClass(volume, index, mask) {
+  const label = volume.semantics[index];
+  const camera = volume.mask_camera[index] !== 0;
+  const lidar = volume.mask_lidar[index] !== 0;
+  const observed = (mask !== 'lidar' && camera) || (mask !== 'camera' && lidar);
+  if (observed && label <= 17) return label;
+  // Legacy previews only identify occupied cells observed by at least one sensor.
+  const occupied = volume.occupied_mask ? volume.occupied_mask[index] !== 0 : (camera || lidar) && label < 17;
+  return occupied ? OCC3D_UNKNOWN : OCC3D_BLANK;
+}
+
+function occ3dOccupiedSemantic(volume, index) {
+  const id = volume.occupied_semantics?.[index] ?? volume.semantics[index];
+  if (!volume.occupied_semantics && !volume.mask_camera[index] && !volume.mask_lidar[index]) return null;
+  return id < 17 ? id : null;
+}
+
+function createOcc3DView(canvas, shape, lower, resolution, colors) {
+  const [nx, ny, nz] = shape;
+  const voxelCount = nx * ny * nz;
+  const free = 17;
+  const unknown = 18;
+  const limits = [350_000, 24_000, 24_000]; // Occupied, free, and unknown display limits.
+  const unknownCubeAlpha = 30;
+  const unknownFallbackColor = [112, 134, 158];
+  const stride = 16; // Three float32 coordinates followed by four normalized color bytes.
+  const zeroCounts = { shown: 0, total: 0 };
+  if (![nx, ny, nz].every(size => Number.isSafeInteger(size) && size > 0)
+      || !Number.isSafeInteger(voxelCount) || !lower.every(Number.isFinite)
+      || !Number.isFinite(resolution) || resolution <= 0) return null;
+
+  let gl, webgl2;
+  try {
+    const options = { alpha: false, depth: true, antialias: false };
+    gl = canvas.getContext('webgl2', options);
+    webgl2 = !!gl;
+    if (!gl) gl = canvas.getContext('webgl', options);
+  } catch {
+    return null;
+  }
+  if (!gl) return null;
+
+  // Grid-centered coordinates in voxel units keep the camera numerically stable.
+  // World centers are lower + (index + 0.5) * resolution on each axis.
+  const half = shape.map(n => n / 2);
+  const radius = Math.hypot(...half);
+  const tanHalfFov = Math.tan(Math.PI / 8);
+  const camera = { target: [0, 0, 0], yaw: -Math.PI / 3, pitch: Math.PI / 4, zoom: 1 };
+  const matrix = new Float32Array(16);
+  const objectLineStreams = [
+    { color: [1, 1, 0, 1], vertices: new Float32Array(0) },
+    { color: [0, 1, 1, 1], vertices: new Float32Array(0) },
+  ];
+  let packed = null;
+  let selection = null;
+  let resources;
+  let pendingDraw = false;
+
+  function shader(type, source) {
+    const part = gl.createShader(type);
+    gl.shaderSource(part, source);
+    gl.compileShader(part);
+    if (!gl.getShaderParameter(part, gl.COMPILE_STATUS)) {
+      const message = gl.getShaderInfoLog(part);
+      gl.deleteShader(part);
+      throw new Error(message);
+    }
+    return part;
+  }
+
+  function createResources() {
+    const instancing = webgl2 ? gl : gl.getExtension('ANGLE_instanced_arrays');
+    if (!instancing) throw new Error('WebGL instancing is unavailable.');
+    const divisor = webgl2 ? gl.vertexAttribDivisor.bind(gl) : instancing.vertexAttribDivisorANGLE.bind(instancing);
+    const drawCubes = webgl2 ? gl.drawElementsInstanced.bind(gl) : instancing.drawElementsInstancedANGLE.bind(instancing);
+    const version = webgl2 ? '#version 300 es\n' : '';
+    const attribute = webgl2 ? 'in' : 'attribute';
+    const vertex = shader(gl.VERTEX_SHADER, `${version}
+      ${attribute} vec4 a_vertex;
+      ${attribute} vec3 a_center;
+      ${attribute} vec4 a_color;
+      uniform mat4 u_matrix;
+      uniform float u_pointSize;
+      ${webgl2 ? 'out' : 'varying'} mediump vec4 v_color;
+      void main() {
+        gl_Position = u_matrix * vec4(a_center + a_vertex.xyz, 1.0);
+        gl_PointSize = u_pointSize;
+        v_color = vec4(a_color.rgb * a_vertex.w, a_color.a);
+      }`);
+    const fragment = shader(gl.FRAGMENT_SHADER, `${version}
+      precision mediump float;
+      ${webgl2 ? 'in mediump vec4 v_color; out vec4 pixel;' : 'varying mediump vec4 v_color;'}
+      void main() { ${webgl2 ? 'pixel' : 'gl_FragColor'} = v_color; }`);
+    const program = gl.createProgram();
+    gl.attachShader(program, vertex);
+    gl.attachShader(program, fragment);
+    gl.linkProgram(program);
+    gl.deleteShader(vertex);
+    gl.deleteShader(fragment);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      const message = gl.getProgramInfoLog(program);
+      gl.deleteProgram(program);
+      throw new Error(message);
+    }
+
+    const corners = [
+      [-.5, -.5, -.5], [.5, -.5, -.5], [.5, .5, -.5], [-.5, .5, -.5],
+      [-.5, -.5, .5], [.5, -.5, .5], [.5, .5, .5], [-.5, .5, .5],
+    ];
+    const faces = [
+      [0, 3, 2, 1, .58], [4, 5, 6, 7, 1], [0, 1, 5, 4, .85],
+      [1, 2, 6, 5, .72], [2, 3, 7, 6, .75], [3, 0, 4, 7, .82],
+    ];
+    const vertices = [];
+    const indices = [];
+    for (const [a, b, c, d, shade] of faces) {
+      const first = vertices.length / 4;
+      for (const i of [a, b, c, d]) vertices.push(...corners[i], shade);
+      for (const i of [0, 1, 2, 0, 2, 3]) indices.push(first + i);
+    }
+    const cubeVertices = gl.createBuffer();
+    const cubeIndices = gl.createBuffer();
+    const cubes = gl.createBuffer();
+    const points = gl.createBuffer();
+    const unknownCubes = gl.createBuffer();
+    const lineBuffers = objectLineStreams.map(() => gl.createBuffer());
+    if (!cubeVertices || !cubeIndices || !cubes || !points || !unknownCubes || lineBuffers.some(buffer => !buffer)) {
+      throw new Error('Could not allocate WebGL buffers.');
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, cubeVertices);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cubeIndices);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(indices), gl.STATIC_DRAW);
+
+    gl.clearColor(12 / 255, 19 / 255, 28 / 255, 1);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.CULL_FACE);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    return {
+      program, cubeVertices, cubeIndices, cubes, points, unknownCubes, lineBuffers, divisor, drawCubes,
+      vertex: gl.getAttribLocation(program, 'a_vertex'),
+      center: gl.getAttribLocation(program, 'a_center'),
+      color: gl.getAttribLocation(program, 'a_color'),
+      matrix: gl.getUniformLocation(program, 'u_matrix'),
+      pointSize: gl.getUniformLocation(program, 'u_pointSize'),
+    };
+  }
+
+  try {
+    resources = createResources();
+  } catch {
+    return null;
+  }
+
+  function makeStream(count) {
+    const buffer = new ArrayBuffer(count * stride);
+    const xyz = new Float32Array(buffer);
+    const rgba = new Uint8Array(buffer);
+    return {
+      count, buffer,
+      write(slot, index, label, alpha = 255, color = colors[label]) {
+        // XYZ C order: Z varies fastest, then Y, then X.
+        const xy = Math.floor(index / nz);
+        const base = slot * 4;
+        xyz[base] = Math.floor(xy / ny) + .5 - half[0];
+        xyz[base + 1] = xy % ny + .5 - half[1];
+        xyz[base + 2] = index % nz + .5 - half[2];
+        rgba.set(color, slot * stride + 12);
+        rgba[slot * stride + 15] = alpha;
+      },
+    };
+  }
+
+  function buildGeometry(volume, mask, showFree, showUnknown, classBits) {
+    function labelAt(index) {
+      const id = occ3dVoxelClass(volume, index, mask);
+      if (id === OCC3D_BLANK) return -1;
+      if (id === unknown) {
+        const semantic = occ3dOccupiedSemantic(volume, index);
+        return showUnknown && (semantic === null || (classBits & (1 << semantic))) ? unknown : -1;
+      }
+      if (id === free) return showFree ? free : -1;
+      return (classBits & (1 << id)) ? id : -1;
+    }
+    const groupOf = label => label < free ? 0 : label === free ? 1 : 2;
+    const totals = [0, 0, 0];
+    for (let i = 0; i < voxelCount; i++) {
+      const label = labelAt(i);
+      if (label >= 0) totals[groupOf(label)]++;
+    }
+    const counts = totals.map((total, i) => Math.min(total, limits[i]));
+    const cubes = makeStream(counts[0]);
+    const points = makeStream(counts[1]);
+    const unknownCubes = makeStream(counts[2]);
+
+    // Sample one voxel per interval in each eligible stream. Jitter the sample
+    // inside the interval so regular strides cannot erase entire rows or layers.
+    function chooseOrdinal(group, slot) {
+      if (totals[group] === counts[group]) return slot;
+      const start = Math.floor(slot * totals[group] / counts[group]);
+      const end = Math.floor((slot + 1) * totals[group] / counts[group]);
+      const hash = Math.imul(slot + 1, 0x45d9f3b);
+      return start + (((hash ^ (hash >>> 16)) >>> 0) % (end - start));
+    }
+    const visited = [0, 0, 0];
+    const written = [0, 0, 0];
+    const next = counts.map((count, group) => count ? chooseOrdinal(group, 0) : -1);
+    for (let i = 0; i < voxelCount; i++) {
+      const label = labelAt(i);
+      if (label < 0) continue;
+      const group = groupOf(label);
+      if (visited[group]++ !== next[group]) continue;
+      const slot = written[group]++;
+      if (group === 0) cubes.write(slot, i, label);
+      else if (group === 1) points.write(slot, i, label, 135);
+      else {
+        const semantic = occ3dOccupiedSemantic(volume, i);
+        const color = semantic === null ? unknownFallbackColor : colors[semantic];
+        unknownCubes.write(slot, i, label, unknownCubeAlpha, color);
+      }
+      next[group] = written[group] < counts[group] ? chooseOrdinal(group, written[group]) : -1;
+    }
+    return {
+      cubes, points, unknownCubes,
+      shown: cubes.count + points.count + unknownCubes.count,
+      total: totals[0] + totals[1] + totals[2],
+    };
+  }
+
+  function upload() {
+    if (!resources || !packed) return;
+    for (const kind of ['cubes', 'points', 'unknownCubes']) {
+      if (!packed[kind].count) continue;
+      gl.bindBuffer(gl.ARRAY_BUFFER, resources[kind]);
+      gl.bufferData(gl.ARRAY_BUFFER, packed[kind].buffer, gl.DYNAMIC_DRAW);
+    }
+  }
+
+  function uploadObjectLines() {
+    if (!resources || gl.isContextLost()) return;
+    objectLineStreams.forEach(({ vertices }, index) => {
+      if (!vertices.length) return;
+      gl.bindBuffer(gl.ARRAY_BUFFER, resources.lineBuffers[index]);
+      gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.DYNAMIC_DRAW);
+    });
+  }
+
+  // Each six-float record is one segment in current ego coordinates, in meters.
+  function setObjectLines(boxLines, trackLines) {
+    [boxLines, trackLines].forEach((lines, index) => {
+      const vertices = new Float32Array(lines.length - lines.length % 6);
+      for (let i = 0; i < vertices.length; i += 3) {
+        // Invert world = lower + (gridCentered + half) * resolution.
+        for (let axis = 0; axis < 3; axis++) {
+          vertices[i + axis] = (lines[i + axis] - lower[axis]) / resolution - half[axis];
+        }
+      }
+      objectLineStreams[index].vertices = vertices;
+    });
+    uploadObjectLines();
+    draw();
+  }
+
+  function update(volume, mask, showFree, showUnknown, enabledClasses) {
+    if (!volume || ![volume.semantics, volume.mask_lidar, volume.mask_camera]
+      .every(field => field && field.length === voxelCount)) {
+      selection = packed = null;
+      draw();
+      return { ...zeroCounts };
+    }
+    let classBits = 0;
+    for (let id = 0; id < free; id++) {
+      if (enabledClasses.has(id)) classBits |= (1 << id);
+    }
+    if (!selection || selection.volume !== volume || selection.mask !== mask
+        || selection.showFree !== showFree || selection.showUnknown !== showUnknown
+        || selection.classBits !== classBits) {
+      packed = buildGeometry(volume, mask, showFree, showUnknown, classBits);
+      selection = { volume, mask, showFree, showUnknown, classBits };
+      upload();
+    }
+    draw();
+    return { shown: packed.shown, total: packed.total };
+  }
+
+  function basis() {
+    const sinYaw = Math.sin(camera.yaw), cosYaw = Math.cos(camera.yaw);
+    const sinPitch = Math.sin(camera.pitch), cosPitch = Math.cos(camera.pitch);
+    return {
+      right: [-sinYaw, cosYaw, 0],
+      up: [-cosYaw * sinPitch, -sinYaw * sinPitch, cosPitch],
+      back: [cosYaw * cosPitch, sinYaw * cosPitch, sinPitch],
+    };
+  }
+
+  function distanceAt(aspect) {
+    const fit = radius * 1.06 / Math.sin(Math.atan(tanHalfFov * Math.min(aspect, 1)));
+    return fit * camera.zoom;
+  }
+
+  function project(aspect) {
+    const { right, up, back } = basis();
+    const distance = distanceAt(aspect);
+    const near = Math.max(distance * .001, .01);
+    const far = distance + radius * 4 + Math.hypot(...camera.target);
+    const depth = (far + near) / (near - far);
+    const xScale = 1 / (tanHalfFov * aspect);
+    const yScale = 1 / tanHalfFov;
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const eyeDepth = distance + dot(back, camera.target);
+    for (let i = 0; i < 3; i++) {
+      matrix[i * 4] = right[i] * xScale;
+      matrix[i * 4 + 1] = up[i] * yScale;
+      matrix[i * 4 + 2] = back[i] * depth;
+      matrix[i * 4 + 3] = -back[i];
+    }
+    matrix[12] = -dot(right, camera.target) * xScale;
+    matrix[13] = -dot(up, camera.target) * yScale;
+    matrix[14] = -eyeDepth * depth + (2 * far * near) / (near - far);
+    matrix[15] = eyeDepth;
+    return matrix;
+  }
+
+  function bindStream(buffer, step) {
+    const { center, color, divisor } = resources;
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.enableVertexAttribArray(center);
+    gl.vertexAttribPointer(center, 3, gl.FLOAT, false, stride, 0);
+    divisor(center, step);
+    gl.enableVertexAttribArray(color);
+    gl.vertexAttribPointer(color, 4, gl.UNSIGNED_BYTE, true, stride, 12);
+    divisor(color, step);
+  }
+
+  function renderObjectLines() {
+    const { vertex, center, color, divisor, lineBuffers } = resources;
+    gl.disable(gl.DEPTH_TEST);
+    gl.disableVertexAttribArray(vertex);
+    gl.vertexAttrib4f(vertex, 0, 0, 0, 1);
+    gl.disableVertexAttribArray(color);
+    gl.enableVertexAttribArray(center);
+    divisor(center, 0);
+    objectLineStreams.forEach(({ vertices, color: lineColor }, index) => {
+      if (!vertices.length) return;
+      gl.bindBuffer(gl.ARRAY_BUFFER, lineBuffers[index]);
+      gl.vertexAttribPointer(center, 3, gl.FLOAT, false, 0, 0);
+      gl.vertexAttrib4f(color, ...lineColor);
+      gl.drawArrays(gl.LINES, 0, vertices.length / 3);
+    });
+    gl.enable(gl.DEPTH_TEST);
+  }
+
+  function render() {
+    pendingDraw = false;
+    const cssWidth = canvas.clientWidth;
+    const cssHeight = canvas.clientHeight;
+    if (!resources || gl.isContextLost() || !cssWidth || !cssHeight) return;
+    const scale = Math.min(window.devicePixelRatio || 1, 2, 2048 / Math.max(cssWidth, cssHeight));
+    const width = Math.max(1, Math.round(cssWidth * scale));
+    const height = Math.max(1, Math.round(cssHeight * scale));
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const hasObjectLines = objectLineStreams.some(({ vertices }) => vertices.length);
+    if (!packed?.shown && !hasObjectLines) return;
+    gl.useProgram(resources.program);
+    gl.uniformMatrix4fv(resources.matrix, false, project(width / height));
+    gl.uniform1f(resources.pointSize, Math.max(1, 1.5 * scale));
+    if (packed?.points.count) {
+      // Draw translucent context first so an opaque occupied cube always wins.
+      gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      gl.disableVertexAttribArray(resources.vertex);
+      gl.vertexAttrib4f(resources.vertex, 0, 0, 0, 1);
+      bindStream(resources.points, 0);
+      gl.drawArrays(gl.POINTS, 0, packed.points.count);
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+    }
+    if (packed && (packed.cubes.count || packed.unknownCubes.count)) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, resources.cubeVertices);
+      gl.enableVertexAttribArray(resources.vertex);
+      gl.vertexAttribPointer(resources.vertex, 4, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, resources.cubeIndices);
+      if (packed.unknownCubes.count) {
+        // Draw unknown context beneath the occupied geometry so it stays legible.
+        gl.depthMask(false);
+        gl.enable(gl.BLEND);
+        bindStream(resources.unknownCubes, 1);
+        resources.drawCubes(gl.TRIANGLES, 36, gl.UNSIGNED_BYTE, 0, packed.unknownCubes.count);
+        gl.disable(gl.BLEND);
+        gl.depthMask(true);
+      }
+      if (packed.cubes.count) {
+        bindStream(resources.cubes, 1);
+        resources.drawCubes(gl.TRIANGLES, 36, gl.UNSIGNED_BYTE, 0, packed.cubes.count);
+      }
+    }
+    if (hasObjectLines) renderObjectLines();
+  }
+
+  function draw() {
+    if (pendingDraw) return;
+    pendingDraw = true;
+    window.requestAnimationFrame(render);
+  }
+
+  function reset() {
+    camera.target = [0, 0, 0];
+    camera.yaw = -Math.PI / 3;
+    camera.pitch = Math.PI / 4;
+    camera.zoom = 1;
+    draw();
+  }
+
+  function top() {
+    camera.yaw = Math.PI; // Match the slice: +X up, +Y left.
+    camera.pitch = Math.PI / 2;
+    draw();
+  }
+
+  let drag = null;
+  canvas.style.touchAction = 'none';
+  canvas.addEventListener('contextmenu', event => event.preventDefault());
+  canvas.addEventListener('pointerdown', event => {
+    if (drag || (event.button !== 0 && event.button !== 2)) return;
+    drag = { pointer: event.pointerId, x: event.clientX, y: event.clientY, pan: event.button === 2 };
+    canvas.setPointerCapture(event.pointerId);
+  });
+  canvas.addEventListener('pointermove', event => {
+    if (!drag || event.pointerId !== drag.pointer) return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    if (drag.pan || event.shiftKey) {
+      const height = Math.max(1, canvas.clientHeight);
+      const distance = distanceAt(Math.max(1, canvas.clientWidth) / height);
+      const scale = 2 * distance * tanHalfFov / height;
+      const { right, up } = basis();
+      for (let i = 0; i < 3; i++) camera.target[i] += scale * (dy * up[i] - dx * right[i]);
+    } else {
+      camera.yaw -= dx * .007;
+      camera.pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, camera.pitch + dy * .007));
+    }
+    draw();
+  });
+  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    canvas.addEventListener(name, event => {
+      if (drag && drag.pointer === event.pointerId) drag = null;
+    });
+  }
+  canvas.addEventListener('wheel', event => {
+    event.preventDefault();
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+    camera.zoom = Math.max(.025, Math.min(30, camera.zoom * Math.exp(event.deltaY * unit * .001)));
+    draw();
+  }, { passive: false });
+  if (window.ResizeObserver) new window.ResizeObserver(draw).observe(canvas);
+  window.addEventListener('resize', draw);
+  canvas.addEventListener('webglcontextlost', event => {
+    event.preventDefault();
+    resources = null;
+  });
+  canvas.addEventListener('webglcontextrestored', () => {
+    try {
+      resources = createResources();
+      upload();
+      uploadObjectLines();
+      draw();
+    } catch {
+      resources = null;
+    }
+  });
+  draw();
+  return { update, setObjectLines, draw, reset, top };
+}

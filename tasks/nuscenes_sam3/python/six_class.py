@@ -162,6 +162,7 @@ def parser():
     p.add_argument('--max-edge',type=float,default=6.)
     p.add_argument('--plane-classes',nargs='+',default=None,help='Class names to render as planes; default sidewalk road')
     p.add_argument('--compute-polygon',action='store_true',help='Compute inferred polygon planes from labeled LiDAR points')
+    p.add_argument('--points-only',action='store_true',help='Save camera masks and semantic LiDAR points without BEV, planes, or legacy viewers')
     p.add_argument('--no-scene-viewer',action='store_true',help='Skip offline per-scene 3D timeline')
     add_filter_args(p)
     add_temporal_args(p)
@@ -176,15 +177,17 @@ def main(argv=None):
     if args.samples<1 or args.start_index<0:raise ValueError('samples>=1 and start-index>=0 required')
     if not all(np.isfinite(x) and 0<=x<=1 for x in (args.score_threshold,args.mask_threshold)):
         raise ValueError('Thresholds must be in [0,1]')
-    if not all(np.isfinite(x) and x>0 for x in (args.bev_resolution,args.bev_roi_size,args.max_edge)):
-        raise ValueError('Grid dimensions and max-edge must be finite positive')
-    size=args.bev_roi_size/args.bev_resolution
-    if not np.isclose(size,round(size),rtol=0,atol=1e-8) or size*size>16000000:
-        raise ValueError('ROI/resolution must be integral and at most16M cells')
+    if not args.points_only:
+        if not all(np.isfinite(x) and x>0 for x in (args.bev_resolution,args.bev_roi_size,args.max_edge)):
+            raise ValueError('Grid dimensions and max-edge must be finite positive')
+        size=args.bev_roi_size/args.bev_resolution
+        if not np.isclose(size,round(size),rtol=0,atol=1e-8) or size*size>16000000:
+            raise ValueError('ROI/resolution must be integral and at most16M cells')
     output=(args.output_dir or ROOT/'outputs/nuscenes_six_classes'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')).resolve()
     if output.exists() and (not output.is_dir() or any(output.iterdir())):raise FileExistsError(output)
     categories=categories_from_txt(args.classes_file.resolve())
-    names=taxonomy_from_categories(categories);plane_ids=resolve_planes(names,args.plane_classes)
+    names=taxonomy_from_categories(categories)
+    plane_ids=() if args.points_only else resolve_planes(names,args.plane_classes)
     display_names=load_display_names(args.classes_file.resolve())
     palette=palette_for(names,load_colors(args.classes_file.resolve()))
     dataset=NuScenesMini(args.dataset_dir.resolve(),version=args.version,require_lidarseg=False);views=dataset.select_views(list(CAMERAS),args.split,args.scenes)
@@ -236,7 +239,7 @@ def main(argv=None):
                     panel.save(cameras/f'{name}_comparison.jpg',quality=94)
                     save_json(cameras/f'{name}_instances.json',instances)
                     save_json(cameras/f'{name}_source.json',{'camera_token':view['camera_token'],'sample_token':view['sample_token'],'image_path':str(view['image_path'])})
-                    print(f'{name}: six-class instances={len(instances)}, assigned={(prediction!=0).mean():.1%}, {time.perf_counter()-started:.1f}s',flush=True)
+                    print(f'{name}: configured instances={len(instances)}, assigned={(prediction!=0).mean():.1%}, {time.perf_counter()-started:.1f}s',flush=True)
                 fused=fuse_point_labels(len(full['xyz']),observations,len(names))
                 clean=clean_point_support(full['xyz'],fused['prediction'],point_instances,filter_config,surface_class_ids=plane_ids)
                 from tasks.nuscenes_sam3.python.instance_merge import merge_instance_support
@@ -247,7 +250,8 @@ def main(argv=None):
                 save_json(frame/'point_filter.json',{'metadata':clean['metadata'],'instances':clean['instances']})
                 np.savez_compressed(frame/'points.npz',xyz=full['xyz'],**fused,camera_names=np.array([view['camera'] for view in frame_views]),
                                     filtered_prediction=clean['prediction'],filter_keep_mask=clean['keep_mask'],removed_point_indices=clean['removed_indices'])
-                save_frame_bev(frame,full['xyz'],fused['prediction'],fused['covered'],palette,args.bev_resolution,args.bev_roi_size,args.max_edge,names,plane_ids,clean["prediction"],compute_polygon=args.compute_polygon)
+                if not args.points_only:
+                    save_frame_bev(frame,full['xyz'],fused['prediction'],fused['covered'],palette,args.bev_resolution,args.bev_roi_size,args.max_edge,names,plane_ids,clean['prediction'],compute_polygon=args.compute_polygon)
                 completed.append(frame);run['processed_frames']+=1
             if temporal_config['enabled']:
                 from tasks.nuscenes_sam3.python.temporal_context import generate_temporal_context
@@ -267,15 +271,21 @@ def main(argv=None):
             torch=sys.modules.get('torch')
             if isinstance(torch,ModuleType) and getattr(torch,'__file__',None) and torch.cuda.is_available():
                 torch.cuda.empty_cache()
-        if not args.no_scene_viewer:
-            from tasks.nuscenes_sam3.python.scene_export import export_scenes
-            export_scenes(output,output/'scenes',args.dataset_dir.resolve(),plane_classes=[names[cid] for cid in plane_ids],point_filter=filter_config,version=args.version,temporal_relabel=temporal_config,compute_polygon=args.compute_polygon,box_device=args.device)
-        page(output,completed,names,plane_ids,compute_polygon=args.compute_polygon);run['status']='completed'
+        if not args.points_only:
+            if not args.no_scene_viewer:
+                from tasks.nuscenes_sam3.python.scene_export import export_scenes
+                export_scenes(output,output/'scenes',args.dataset_dir.resolve(),plane_classes=[names[cid] for cid in plane_ids],point_filter=filter_config,version=args.version,temporal_relabel=temporal_config,compute_polygon=args.compute_polygon,box_device=args.device)
+            page(output,completed,names,plane_ids,compute_polygon=args.compute_polygon)
+        run['status']='completed'
     except BaseException as error:
         run.update(status='interrupted' if isinstance(error,KeyboardInterrupt) else 'failed',error=str(error));raise
     finally:
         run['finished_at']=datetime.now(timezone.utc).isoformat();save_json(output/'run_config.json',run)
-    print(f'Six-class results: {output/"result.html"}',flush=True);return 0
+    if args.points_only:
+        print(f'SAM3 points and masks ({len(categories)} configured classes): {output}',flush=True)
+    else:
+        print(f'Six-class results: {output/"result.html"}',flush=True)
+    return 0
 
 
 if __name__=='__main__':
