@@ -20,10 +20,13 @@ from shared.python.runtime import ROOT, ensure_environment, save_json
 from tasks.flat_ground.python.geometry import pose_matrix
 from tasks.flat_ground.python.project_semantics import CameraFrames
 from tasks.nuscenes_sam3.python.bev_dataset import _rigid
-from tasks.nuscenes_sam3.python.object_pointclouds import ObjectPointClouds, _box_local_points, _support_names
+from tasks.nuscenes_sam3.python.object_pointclouds import (
+    ObjectPointClouds, _DYNAMIC_NAMES, _box_local_points, _support_names,
+)
 from tasks.nuscenes_sam3.python.object_tracking import SceneTracker
 from tasks.nuscenes_sam3.python.occ3d_voxels import ego_roof_bounds
-from tasks.nuscenes_sam3.python.occ3d_grid import LOWER, UPPER, RESOLUTION, add_grid_args, grid_config
+from tasks.nuscenes_sam3.python.occ3d_modules import MODULE_DEFAULTS, add_module_args, farthest_point_indices, module_config
+from tasks.nuscenes_sam3.python.occ3d_grid import LOWER, UPPER, RESOLUTION, VLA_GRID_FRAME, add_grid_args, grid_config
 
 
 CLASSES = ('others', 'barrier', 'bicycle', 'bus', 'car', 'construction_vehicle',
@@ -39,6 +42,8 @@ STATIC_IDS = (1, 8, 11, 12, 13, 14, 15, 16)
 CLASS_ALIASES = {'road': 'driveable_surface', 'drivable_surface': 'driveable_surface',
                  'crosswalk': 'driveable_surface', 'person': 'pedestrian', 'building': 'manmade'}
 UNMAPPED = 255
+SCENE_FUSION = 'scene_points_current_dynamic_tracked_templates_joint_voxel_vote'
+DYNAMIC_IDS = tuple(cid for cid, name in enumerate(CLASSES) if name in _DYNAMIC_NAMES)
 PREVIEW_FORMAT = 'occ3d-preview-v1'
 
 
@@ -100,10 +105,6 @@ def _new_output(path):
 
 def _apply(points, transform):
     return points @ transform[:3, :3].T + transform[:3, 3]
-
-
-def _join(parts, dtype, shape):
-    return np.concatenate(parts) if parts else np.empty(shape, dtype=dtype)
 
 
 def _taxonomy(manifest, overrides):
@@ -200,9 +201,19 @@ def _load_frame(directory, row, dataset, scene, scene_to_global, names, lookup, 
     box_report = _json(_contained(directory, row['bounding_box_file']))
     if box_report.get('metadata', {}).get('source') != 'bevfusion_detection':
         raise ValueError(f'{token} requires saved BEVFusion detector boxes')
-    candidates = [box for box in box_report['boxes'] if _support_names(box) is not None]
+    tracked = _track_frame_points(xyz, direct, box_report['boxes'], names, lookup,
+                                  filterer, tracker, int(scan['timestamp']), index)
+    return {'token': token, 'timestamp_us': int(scan['timestamp']), 'sample': sample,
+            'lidar_to_ego': lidar_to_ego, 'ego_to_global': ego_to_global,
+            'scene_to_ego': np.linalg.inv(ego_to_scene), 'lidar': scan, 'ego': ego,
+            'source_dir': row.get('source_dir'), 'xyz': xyz, 'surface_ids': plane_ids,
+            'ego_roof_returns_removed': int(roof_returns.sum()), **tracked}
+
+
+def _track_frame_points(xyz, direct, candidates, names, lookup, filterer, tracker, timestamp, index):
+    candidates = [box for box in candidates if _support_names(box) is not None]
     boxes, samples, stats = filterer.filter(candidates, xyz, direct)
-    tracker.update(boxes, int(scan['timestamp']), index)
+    tracker.update(boxes, timestamp, index)
     owner = np.zeros(len(xyz), dtype=np.int32)
     mutable_zone = np.zeros(len(xyz), dtype=bool)
     for box in candidates:
@@ -219,19 +230,17 @@ def _load_frame(directory, row, dataset, scene, scene_to_global, names, lookup, 
         owner[indices] = track_id
         mapped[indices] = _labels_for_box(direct[indices], box, names, lookup)
         local_points[track_id] = (local[take], mapped[indices].copy())
-    return {'token': token, 'timestamp_us': int(scan['timestamp']), 'sample': sample,
-            'lidar_to_ego': lidar_to_ego, 'ego_to_global': ego_to_global,
-            'scene_to_ego': np.linalg.inv(ego_to_scene), 'lidar': scan, 'ego': ego,
-            'source_dir': row.get('source_dir'), 'xyz': xyz, 'labels': mapped,
-            'unlabeled': direct == 0, 'source_labels': direct, 'surface_ids': plane_ids,
-            'owner': owner, 'mutable_zone': mutable_zone, 'local': local_points, 'boxes': boxes,
-            'box_filter': stats, 'ego_roof_returns_removed': int(roof_returns.sum())}
+    source_dynamic = [cid for cid, name in names.items() if name in _DYNAMIC_NAMES]
+    return {'labels': mapped, 'unlabeled': direct == 0, 'source_labels': direct,
+            'source_dynamic': np.isin(direct, source_dynamic),
+            'owner': owner, 'mutable_zone': mutable_zone, 'local': local_points,
+            'boxes': boxes, 'box_filter': stats}
 
 
-def _knn(query, donor_xyz, donor_labels, *, radius=.6, k=5):
-    """Label from frozen, radius-limited donors with a minimum of three votes."""
+def _knn(query, donor_xyz, donor_labels, *, radius=.6, k=5, min_neighbors=3):
+    """Label from frozen, radius-limited donors using a strict majority."""
     labels = np.full(len(query), UNMAPPED, np.uint8)
-    if len(donor_xyz) < 3 or len(query) == 0:
+    if len(donor_xyz) < min_neighbors or len(query) == 0:
         return labels
     cells = np.floor(donor_xyz / radius).astype(np.int64)
     order = np.lexsort(cells.T[::-1])
@@ -246,7 +255,7 @@ def _knn(query, donor_xyz, donor_labels, *, radius=.6, k=5):
         ids = np.concatenate(nearby)
         dist = np.sum((donor_xyz[ids] - point) ** 2, axis=1)
         candidates = np.flatnonzero(dist <= radius**2)
-        if len(candidates) < 3:
+        if len(candidates) < min_neighbors:
             continue
         selected = candidates[np.lexsort((ids[candidates], dist[candidates]))[:k]]
         counts = np.bincount(donor_labels[ids[selected]], minlength=17)
@@ -268,68 +277,119 @@ def _templates(records):
             for track_id, (xyz, labels) in tracks.items()}
 
 
-def _aggregate(records, static_scope, knn):
-    timers = {'knn_seconds': 0., 'aggregation_seconds': 0.}
-    start = perf_counter()
+def _fill_scene_labels(records, static_scope, knn_options):
+    static_points, static_classes = [], []
     for record in records:
-        record['static'] = (record['owner'] == 0) & np.isin(record['labels'], STATIC_IDS)
+        static = (record['owner'] == 0) & np.isin(record['labels'], STATIC_IDS)
         surface_points = np.isin(record['source_labels'], record['surface_ids'])
-        record['static'] &= surface_points if static_scope == 'surfaces' else (~record['mutable_zone'] | surface_points)
-    static_xyz = np.concatenate([record['xyz'][record['static']] for record in records])
-    static_labels = np.concatenate([record['labels'][record['static']] for record in records])
+        static &= surface_points if static_scope == 'surfaces' else (~record['mutable_zone'] | surface_points)
+        static_points.append(record['xyz'][static])
+        static_classes.append(record['labels'][static])
+    static_xyz = np.concatenate(static_points)
+    static_labels = np.concatenate(static_classes)
     templates = _templates(records)
-    timers['aggregation_seconds'] += perf_counter() - start
-    if knn:
-        start = perf_counter()
+    for record in records:
+        labels, xyz, owner = (record[key] for key in ('labels', 'xyz', 'owner'))
+        queries = np.flatnonzero(record['unlabeled'] & ~record['mutable_zone'])
+        votes = _knn(xyz[queries], static_xyz, static_labels, **knn_options)
+        accepted = votes != UNMAPPED
+        labels[queries[accepted]] = votes[accepted]
+        for box in sorted(record['boxes'], key=lambda item: (-item['score'], item['track_id'])):
+            track_id = box['track_id']
+            if track_id not in templates:
+                continue
+            crop = _box_local_points(xyz, box)
+            if crop is None:
+                continue
+            indices, local, _ = crop
+            keep = record['unlabeled'][indices] & (labels[indices] == UNMAPPED) & (owner[indices] == 0)
+            donor_xyz, donor_labels = templates[track_id]
+            defined = donor_labels != UNMAPPED
+            votes = _knn(local[keep], donor_xyz[defined], donor_labels[defined], **knn_options)
+            accepted = votes != UNMAPPED
+            indices = indices[keep][accepted]
+            labels[indices] = votes[accepted]
+            owner[indices] = track_id
+            if len(indices):
+                prior_xyz, prior_labels = record['local'][track_id]
+                record['local'][track_id] = (
+                    np.concatenate((prior_xyz, local[keep][accepted])),
+                    np.concatenate((prior_labels, votes[accepted])),
+                )
+
+
+def _sample_frame(record, count):
+    """Sample labeled observations while keeping ownership and track-local points aligned."""
+    indices = farthest_point_indices(record['xyz'], count)
+    for key in ('xyz', 'labels', 'unlabeled', 'source_labels', 'source_dynamic', 'owner', 'mutable_zone'):
+        record[key] = record[key][indices]
+    record['sample_indices'] = indices
+    local = {}
+    for box in record['boxes']:
+        track_id = box['track_id']
+        owned = record['owner'] == track_id
+        pose = np.asarray(box['object_cloud_pose'])
+        points = (record['xyz'][owned] - pose[:3, 3]) @ pose[:3, :3]
+        local[track_id] = (points.astype(np.float32), record['labels'][owned])
+    record['local'] = local
+
+
+def _fuse_scene_points(records, static_scope, knn, modules=None):
+    """Pool the scene background and build separate box-local object templates."""
+    modules = module_config(modules or {})
+    input_points = sum(len(record['xyz']) for record in records)
+    started = perf_counter()
+    if modules['fps']:
         for record in records:
-            labels, xyz, owner = record['labels'], record['xyz'], record['owner']
-            queries = np.flatnonzero(record['unlabeled'] & ~record['mutable_zone'])
-            votes = _knn(xyz[queries], static_xyz, static_labels)
-            assigned = queries[votes != UNMAPPED]
-            labels[assigned] = votes[votes != UNMAPPED]
-            record['static'][assigned] = True
-            for box in sorted(record['boxes'], key=lambda item: (-item['score'], item['track_id'])):
-                track_id = box['track_id']
-                if track_id not in templates:
-                    continue
-                crop = _box_local_points(xyz, box)
-                if crop is None:
-                    continue
-                indices, local, _ = crop
-                keep = record['unlabeled'][indices] & (labels[indices] == UNMAPPED) & (owner[indices] == 0)
-                donor_xyz, donor_labels = templates[track_id]
-                defined = donor_labels != UNMAPPED
-                votes = _knn(local[keep], donor_xyz[defined], donor_labels[defined])
-                accepted = votes != UNMAPPED
-                indices = indices[keep][accepted]
-                if len(indices):
-                    labels[indices] = votes[accepted]
-                    owner[indices] = track_id
-                    prior_xyz, prior_labels = record['local'][track_id]
-                    record['local'][track_id] = (np.concatenate((prior_xyz, local[keep][accepted])),
-                                                  np.concatenate((prior_labels, votes[accepted])))
-        timers['knn_seconds'] = perf_counter() - start
-        start = perf_counter()
-        static_xyz = np.concatenate([record['xyz'][record['static']] for record in records])
-        static_labels = np.concatenate([record['labels'][record['static']] for record in records])
-        templates = _templates(records)
-        timers['aggregation_seconds'] += perf_counter() - start
-    return (static_xyz, static_labels), templates, timers
+            if len(record['xyz']) > modules['fps_points']:
+                _sample_frame(record, modules['fps_points'])
+    fps_seconds = perf_counter() - started if modules['fps'] else 0.
+    sampled_points = sum(len(record['xyz']) for record in records)
+
+    started = perf_counter()
+    if knn:
+        _fill_scene_labels(records, static_scope, {
+            'k': modules['knn_k'], 'radius': modules['knn_radius'],
+            'min_neighbors': modules['knn_min_neighbors'],
+        })
+    knn_seconds = perf_counter() - started if knn else 0.
+
+    started = perf_counter()
+    scene_points, scene_labels = [], []
+    for record in records:
+        labels = record['labels']
+        # Preserve the known static classes inside candidate boxes. Ambiguous
+        # returns in those boxes stay with their source frame.
+        dynamic = (record['source_dynamic'] | np.isin(labels, DYNAMIC_IDS) | (record['owner'] != 0)
+                   | (record['mutable_zone'] & ~np.isin(labels, STATIC_IDS)))
+        record['dynamic'] = dynamic
+        scene_points.append(record['xyz'][~dynamic])
+        scene_labels.append(labels[~dynamic])
+    scene_cloud = (np.concatenate(scene_points), np.concatenate(scene_labels))
+    templates = _templates(records)
+    timers = {'fps_seconds': fps_seconds, 'input_points': input_points, 'sampled_points': sampled_points,
+              'knn_seconds': knn_seconds, 'aggregation_seconds': perf_counter() - started}
+    return scene_cloud, templates, timers
 
 
-def _assembly(record, static, templates):
-    xyz, labels, owner = (record[key] for key in ('xyz', 'labels', 'owner'))
-    restored_xyz, restored_labels, replaced = [], [], []
+def _voxelize_frame(scene_cloud, record, templates, lower, upper, resolution):
+    """Vote jointly over the background, current observations and restored objects."""
+    from tasks.nuscenes_sam3.python.occ3d_voxels import voxelize
+
+    points, labels = [scene_cloud[0]], [scene_cloud[1]]
+    restored = []
     for box in record['boxes']:
         track_id = box['track_id']
         if track_id in templates:
-            local, semantic = templates[track_id]
-            restored_xyz.append(_apply(local, np.asarray(box['object_cloud_pose'])))
-            restored_labels.append(semantic)
-            replaced.append(track_id)
-    keep = ~record['static'] & ~np.isin(owner, replaced)
-    return (static, (xyz[keep], labels[keep]),
-            (_join(restored_xyz, np.float32, (0, 3)), _join(restored_labels, np.uint8, (0,))))
+            local_xyz, classes = templates[track_id]
+            points.append(_apply(local_xyz, np.asarray(box['object_cloud_pose'])))
+            labels.append(classes)
+            restored.append(track_id)
+    keep = record['dynamic'] & ~np.isin(record['owner'], restored)
+    points.append(record['xyz'][keep])
+    labels.append(record['labels'][keep])
+    xyz_ego = _apply(np.concatenate(points), record['scene_to_ego'])
+    return voxelize([(xyz_ego, np.concatenate(labels))], lower, upper, resolution)
 
 
 def _viewer_frame_objects(record):
@@ -391,7 +451,25 @@ def _camera_overlay(thumb, mask, lookup, names, record, camera):
     return Image.fromarray(pixels)
 
 
-def _cameras(dataset, record, source_root, lookup, out, *, names, refine):
+def _write_camera_points(out, path, xyz_ego, camera_to_ego, intrinsic, image_size, preview_size):
+    """Save a transparent projection layer at the same size as the preview image."""
+    from tasks.nuscenes_sam3.python.scene_export import project_camera_points
+
+    scale = np.diag([preview_size[0] / image_size[0], preview_size[1] / image_size[1], 1.])
+    camera = {'camera_to_global': camera_to_ego, 'intrinsic': scale @ intrinsic}
+    _, pixels, depth = project_camera_points(xyz_ego, camera, preview_size)
+    # The shared projection keeps the closest return at each preview pixel.
+    ramp = np.clip((depth - 1.) / 49., 0., 1.)
+    colors = np.column_stack((255 - 195 * ramp, 222 - 72 * ramp,
+                              65 + 190 * ramp, np.full(len(depth), 230))).astype(np.uint8)
+    layer = np.zeros((preview_size[1], preview_size[0], 4), dtype=np.uint8)
+    layer[pixels[:, 1], pixels[:, 0]] = colors
+    points_path = path.with_name(f'{path.stem}_lidar.png')
+    Image.fromarray(layer).save(out / points_path)
+    return points_path.as_posix()
+
+
+def _cameras(dataset, record, source_root, lookup, out, *, names, refine, xyz_ego):
     token = record['token']
     world_to_ego = np.linalg.inv(record['ego_to_global'])
     inputs, views, annotations = [], [], {}
@@ -406,10 +484,13 @@ def _cameras(dataset, record, source_root, lookup, out, *, names, refine):
         path = Path('preview_images') / _component(camera_token)
         path = path.with_suffix('.jpg')
         thumbnail.save(out / path, quality=85)
+        camera_to_ego = world_to_ego @ output['camera_to_global']
         inputs.append({'intrinsic': output['intrinsic'], 'width': width, 'height': height,
-                       'camera_to_ego': world_to_ego @ output['camera_to_global']})
+                       'camera_to_ego': camera_to_ego})
         calibration = dataset.tables['calibrated_sensor'][raw['calibrated_sensor_token']]
-        view = {'channel': channel, 'src': path.as_posix()}
+        view = {'channel': channel, 'src': path.as_posix(),
+                'points_src': _write_camera_points(out, path, xyz_ego, camera_to_ego,
+                                                  output['intrinsic'], (width, height), thumbnail.size)}
         saved = Path(record['source_dir']) / 'cameras' if record['source_dir'] else None
         if refine or (saved is not None and (source_root / saved / f'{channel}_class_ids.png').is_file()):
             if saved is None:
@@ -454,13 +535,17 @@ def _label_stats(labels):
 def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None, *,
             static_scope='all_static', occlusion=True, knn=False, refine=False,
             split_source=None, class_map=None,
-            grid_lower=LOWER, grid_upper=UPPER, voxel_size=RESOLUTION, target_tokens=None):
+            grid_lower=LOWER, grid_upper=UPPER, voxel_size=RESOLUTION, target_tokens=None,
+            fps=False, fps_points=MODULE_DEFAULTS['fps_points'], knn_k=MODULE_DEFAULTS['knn_k'],
+            knn_radius=MODULE_DEFAULTS['knn_radius'], knn_min_neighbors=MODULE_DEFAULTS['knn_min_neighbors']):
     """Fuse saved scene observations and optionally emit a subset of the keyframes."""
-    from tasks.nuscenes_sam3.python.occ3d_voxels import visibility, voxelize
+    from tasks.nuscenes_sam3.python.occ3d_voxels import visibility
 
     start = perf_counter()
     if static_scope not in ('all_static', 'surfaces') or (refine and not occlusion):
         raise ValueError('Use a valid static scope and enable occlusion when refining')
+    modules = module_config(dict(fps=fps, fps_points=fps_points, knn_k=knn_k,
+                                 knn_radius=knn_radius, knn_min_neighbors=knn_min_neighbors))
     grid = grid_config(grid_lower, grid_upper, voxel_size)
     lower, upper, resolution = (grid[key] for key in ('lower', 'upper', 'resolution'))
     source = Path(input_dir).resolve(strict=True)
@@ -497,10 +582,10 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
                 'dataset_root': str(dataset.root), 'source_directory': str(source), 'grid': grid,
                 'classes': list(CLASSES), 'frames': [], **splits,
                 'options': {'static_scope': static_scope, 'occlusion': occlusion, 'knn': knn,
-                            'refine': refine, 'class_map': overrides},
+                            'refine': refine, 'class_map': overrides, **modules},
                 'ego_roof_filter': {'reference': 'LIDAR_TOP mount in ego coordinates',
                                     'voxel_exclusion': 'roof envelope and current sensor origin cells'},
-                'label_type': 'pseudo_labels', 'scene_reports': {}}
+                'label_type': 'pseudo_labels', 'scene_fusion': SCENE_FUSION, 'scene_reports': {}}
     save_json(out / 'manifest.json', manifest)
     viewer = {'grid': grid, 'classes': list(CLASSES), 'colors': list(OCC3D_COLORS), 'frames': [], 'tracks_by_scene': {}}
     seen = set()
@@ -512,8 +597,8 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
         names, lookup = _taxonomy(source_manifest, overrides)
         metadata = source_manifest['metadata']
         scene_to_global = _rigid(metadata['scene_to_global'], 'scene_to_global')
-        if static_scope == 'surfaces' and 'plane_class_ids' not in metadata:
-            raise ValueError(f'Surface-only aggregation requires saved plane_class_ids in {scene}')
+        if knn and static_scope == 'surfaces' and 'plane_class_ids' not in metadata:
+            raise ValueError(f'Surface-only KNN donors require saved plane_class_ids in {scene}')
         plane_ids = metadata.get('plane_class_ids', [])
         if not isinstance(plane_ids, list) or any(cid not in names or cid == 0 for cid in plane_ids):
             raise ValueError(f'Invalid surface IDs in {scene}')
@@ -525,12 +610,12 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
         records = [_load_frame(directory, row, dataset, scene, scene_to_global, names, lookup, plane_ids, filterer, tracker, index)
                    for index, row in enumerate(rows)]
         load_seconds = perf_counter() - begin
-        static, templates, timers = _aggregate(records, static_scope, knn)
+        scene_cloud, templates, timers = _fuse_scene_points(records, static_scope, knn, modules)
         output_records = records if output_tokens is None else [
             record for record in records if record['token'] in output_tokens
         ]
         report = {'frames': len(output_records), 'fusion_frames': len(records),
-                  'static_points': len(static[0]), 'object_templates': len(templates),
+                  'fused_points': len(scene_cloud[0]), 'object_templates': len(templates),
                   'source_complete_scene': bool(metadata.get('complete_scene')), 'read_and_tracking_seconds': load_seconds,
                   'source_class_mapping': {name: CLASSES[lookup[cid]] if lookup[cid] != UNMAPPED else None
                                            for cid, name in names.items()}, **timers}
@@ -544,11 +629,11 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
             seen.add(token)
             frame_folder = out / 'frames' / token
             frame_folder.mkdir()
-            cameras, views, camera_metadata = _cameras(dataset, record, source_root, lookup, out, names=names, refine=refine)
             transform = record['scene_to_ego']
-            cloud = [(_apply(points, transform), labels) for points, labels in _assembly(record, static, templates)]
-            semantics, occupied = voxelize(cloud, lower, upper, resolution)
             raw = _apply(record['xyz'], transform)
+            cameras, views, camera_metadata = _cameras(dataset, record, source_root, lookup, out,
+                                                        names=names, refine=refine, xyz_ego=raw)
+            semantics, occupied = _voxelize_frame(scene_cloud, record, templates, lower, upper, resolution)
             origin = record['lidar_to_ego'][:3, 3]
             options = (semantics, occupied, raw, origin, cameras, lower, resolution)
             labels = visibility(*options, occlusion=occlusion, refine=refine,
@@ -614,10 +699,18 @@ def export(input_dir, output_dir):
     if (manifest.get('format') != PREVIEW_FORMAT or manifest.get('status') != 'completed'
             or not manifest.get('frames')):
         raise ValueError('Select a completed Occ3D preview')
+    dataset_id = manifest.get('dataset_id', 'nuscenes')
+    if dataset_id not in ('nuscenes', 'vla'):
+        raise ValueError(f'Unknown Occ3D data source {dataset_id!r}')
     saved_grid = manifest['grid']
     grid = grid_config(saved_grid['lower'], saved_grid['upper'], saved_grid['resolution'])
-    if any(saved_grid.get(key) != grid[key] for key in ('shape', 'axis_order', 'frame')):
+    valid_frames = (grid['frame'], VLA_GRID_FRAME) if dataset_id == 'vla' else (grid['frame'],)
+    if (any(saved_grid.get(key) != grid[key] for key in ('shape', 'axis_order'))
+            or saved_grid.get('frame') not in valid_frames):
         raise ValueError('Preview grid metadata does not match its geometry')
+    standard_grid = grid == grid_config()
+    if dataset_id == 'vla':
+        grid['frame'] = VLA_GRID_FRAME
     shape = tuple(grid['shape'])
     dataset = Path(manifest['dataset_root']).resolve(strict=True)
     out = _new_output(output_dir)
@@ -644,24 +737,45 @@ def export(input_dir, output_dir):
             _link(image_path, out / media_path)
             camera_sensor[_component(camera_token)] = {key: value for key, value in camera.items() if key != 'source_path'}
             camera_sensor[camera_token]['img_path'] = media_path.as_posix()
-        lidar = dict(frame['lidar'])
-        lidar_source = _contained(dataset, lidar['path'])
-        lidar_path = Path('lidar') / (_component(lidar['token']) + '.bin')
-        _link(lidar_source, out / lidar_path)
-        lidar['path'] = lidar_path.as_posix()
+        if dataset_id == 'vla':
+            lidars = frame['lidar_sensors']
+            if not isinstance(lidars, list) or not lidars:
+                raise ValueError(f'Missing VLA LiDAR scans for {token}')
+            sensors = []
+            for lidar in lidars:
+                lidar_source = _contained(dataset, lidar['path'])
+                lidar_path = Path('lidar') / _component(lidar['channel']) / (
+                    _component(lidar['token']) + lidar_source.suffix)
+                _link(lidar_source, out / lidar_path)
+                sensors.append({**lidar, 'path': lidar_path.as_posix()})
+            lidar_metadata = {'lidar_sensors': sensors, 'timestamp_ns': frame['timestamp_ns']}
+        else:
+            lidar = dict(frame['lidar'])
+            lidar_source = _contained(dataset, lidar['path'])
+            lidar_path = Path('lidar') / (_component(lidar['token']) + '.bin')
+            _link(lidar_source, out / lidar_path)
+            lidar['path'] = lidar_path.as_posix()
+            lidar_metadata = {'lidar_sensor': lidar}
         scene_info = scenes.setdefault(scene, {})
         previous = next(reversed(scene_info), '')
         scene_info[token] = {'timestamp': str(frame['timestamp_us']), 'camera_sensor': camera_sensor,
-                             'ego_pose': frame['ego_pose'], 'lidar_sensor': lidar, 'gt_path': label_path.as_posix(),
-                             'prev': previous, 'next': ''}
+                             'ego_pose': frame['ego_pose'], 'gt_path': label_path.as_posix(),
+                             'prev': previous, 'next': '', **lidar_metadata}
         if previous:
             scene_info[previous]['next'] = token
         print(f'OCC3D_FRAME {scene} {token}', flush=True)
+    if dataset_id == 'vla':
+        annotations['dataset_id'] = dataset_id
+        annotations['coordinate_frame'] = 'scene_first_sample_ego'
+        annotations['split_policy'] = manifest.get('split_policy')
     save_json(out / 'annotations.json', annotations)
-    report = {'format': 'occ3d-nuscenes-pseudo-v1', 'source_preview': str(source), 'frame_count': len(seen),
+    report = {'format': 'occ3d-vla-pseudo-v1' if dataset_id == 'vla' else 'occ3d-nuscenes-pseudo-v1',
+              'dataset_id': dataset_id, 'source_preview': str(source), 'frame_count': len(seen),
               'scene_count': len(scenes), 'grid': grid, 'classes': manifest['classes'],
-              'grid_profile': 'occ3d-nuscenes-standard' if grid == grid_config() else 'custom',
+              'grid_profile': ('occ3d-vla-standard' if dataset_id == 'vla' else 'occ3d-nuscenes-standard')
+                              if standard_grid else 'custom',
               'elapsed_seconds': round(perf_counter() - start, 3), 'options': manifest['options'],
+              'scene_fusion': manifest.get('scene_fusion'),
               'label_source': 'byte-identical_preview_archives', 'sensor_media': 'relative_symbolic_links'}
     save_json(out / 'report.json', report)
     return report
@@ -678,13 +792,15 @@ def main(argv=None):
     build.add_argument('--dataset-dir', type=Path, default=ROOT / 'datasets/nuscenes')
     build.add_argument('--version', choices=('v1.0-mini', 'v1.0-trainval'), default='v1.0-mini')
     build.add_argument('--scenes', nargs='+')
-    build.add_argument('--static-scope', choices=('all_static', 'surfaces'), default='all_static')
+    build.add_argument('--static-scope', choices=('all_static', 'surfaces'), default='all_static',
+                       help='Select static KNN donors. Scene fusion uses all point observations.')
     build.add_argument('--no-occlusion', action='store_true')
     build.add_argument('--knn', action='store_true')
     build.add_argument('--refine', action='store_true')
     build.add_argument('--split-source', type=Path)
     build.add_argument('--class-map', type=Path)
     add_grid_args(build)
+    add_module_args(build)
     args = parser.parse_args(argv)
     ensure_environment()
     if args.stage == 'preview':
@@ -692,7 +808,8 @@ def main(argv=None):
                 static_scope=args.static_scope, occlusion=not args.no_occlusion, knn=args.knn,
                 refine=args.refine, split_source=args.split_source,
                 class_map=_json(args.class_map) if args.class_map else None,
-                 grid_lower=args.grid_lower, grid_upper=args.grid_upper, voxel_size=args.voxel_size)
+                grid_lower=args.grid_lower, grid_upper=args.grid_upper, voxel_size=args.voxel_size,
+                **module_config(vars(args)))
     else:
         export(args.input_dir, args.output_dir)
     print(f'OCC3D_DONE {args.output_dir}', flush=True)

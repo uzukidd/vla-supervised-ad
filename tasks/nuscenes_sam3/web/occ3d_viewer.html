@@ -87,6 +87,8 @@ canvas { display: block; width: 100%; height: auto; image-rendering: pixelated; 
 #countObserved { color: var(--accent); }
 .checks { display: flex; flex-wrap: wrap; gap: 5px 14px; margin-top: 10px; }
 .checks label { display: flex; align-items: center; gap: 5px; }
+.unknown-opacity { display: grid; gap: 4px; margin-top: 10px; }
+.unknown-opacity label { display: flex; justify-content: space-between; gap: 8px; }
 input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
 .legend { list-style: none; margin: 10px 0 0; padding: 0; }
 .legend li { display: grid; grid-template-columns: 11px minmax(0, 1fr) auto; gap: 7px; align-items: center; padding: 2px 0; font-size: 12px; }
@@ -103,6 +105,8 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
 .camera-dialog::backdrop { background: #090e15df; }
 .camera-dialog .panel-heading { align-items: center; margin-bottom: 8px; }
 .camera-dialog img { display: block; width: 100%; max-height: calc(100vh - 110px); object-fit: contain; }
+.camera-image-stack { display: block; position: relative; }
+.camera-image-stack .camera-points-layer { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: transparent; pointer-events: none; }
 @media (max-width: 860px) {
   .shell { width: calc(100% - 28px); }
   .controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -178,6 +182,10 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
         <label class="field-label" for="height">Height <output id="height-value" class="mono" for="height">—</output></label>
         <input id="height" type="range" min="0" max="0" step="1" disabled>
       </div>
+      <div class="slice-control" id="sampling-control" hidden>
+        <label class="field-label" for="voxel-sampling">体素采样比例 / Voxel sampling <output id="voxel-sampling-value" class="mono" for="voxel-sampling">100%</output></label>
+        <input id="voxel-sampling" type="range" min="1" max="100" step="1" value="100">
+      </div>
       <div class="plot-area" id="plot-area">
         <div id="map" class="map" hidden>
           <span class="axis top" aria-hidden="true">+X</span>
@@ -220,8 +228,11 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
         <p id="legacy-unknown-note" class="caption" hidden>旧预览仅能识别曾被至少一路传感器观测到的占据格。 / This saved preview has limited unknown coverage.</p>
         <p id="changed" class="caption mono" hidden></p>
         <div class="checks">
-          <label><input id="show-free" type="checkbox" checked>Show free</label>
           <label><input id="show-unknown" type="checkbox" checked>Show unknown</label>
+        </div>
+        <div class="unknown-opacity caption">
+          <label for="unknown-opacity">未知体素不透明度 / Unknown opacity <output id="unknown-opacity-value" for="unknown-opacity">12%</output></label>
+          <input id="unknown-opacity" type="range" min="0" max="100" step="1" value="12">
         </div>
       </section>
       <section class="panel" aria-labelledby="legend-heading">
@@ -235,6 +246,7 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
     <div class="panel-heading">
       <h2 id="camera-heading">Camera views</h2>
       <label class="caption"><input id="camera-overlay" type="checkbox" disabled> Show SAM3 overlays</label>
+      <label class="caption"><input id="camera-points" type="checkbox" disabled> 投影点云 / Projected LiDAR</label>
       <span id="camera-count" class="caption mono"></span>
     </div>
     <div id="camera-grid" class="camera-grid"></div>
@@ -244,9 +256,13 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
   <div class="panel-heading">
     <h2 id="camera-title">Camera view</h2>
     <label class="caption"><input id="camera-overlay-dialog" type="checkbox" disabled> Show SAM3 overlays</label>
+    <label class="caption"><input id="camera-points-dialog" type="checkbox" disabled> 投影点云 / Projected LiDAR</label>
     <form method="dialog"><button type="submit" autofocus>Close</button></form>
   </div>
-  <img id="camera-full" alt="">
+  <div class="camera-image-stack">
+    <img id="camera-full" alt="">
+    <img id="camera-full-points" class="camera-points-layer" alt="" aria-hidden="true" hidden>
+  </div>
 </dialog>
 <script>
 __OCC3D_RENDERER__
@@ -272,8 +288,9 @@ function openPreview(data) {
   const previousButton = $('prev');
   const nextButton = $('next');
   const height = $('height');
-  const showFree = $('show-free');
+  const voxelSampling = $('voxel-sampling');
   const showUnknown = $('show-unknown');
+  const unknownOpacity = $('unknown-opacity');
   const showObjectBoxes = $('show-object-boxes');
   const showObjectTracks = $('show-object-tracks');
   const noObjectLines = new Float32Array(0);
@@ -285,10 +302,14 @@ function openPreview(data) {
   const cameraDialog = $('camera-dialog');
   const cameraFull = $('camera-full');
   const cameraOverlayControls = [$('camera-overlay'), $('camera-overlay-dialog')];
+  const cameraPointControls = [$('camera-points'), $('camera-points-dialog')];
+  const cameraFullPoints = $('camera-full-points');
   const cameraThumbnails = [];
   let activeCamera = null;
   let cameraOverlayAvailable = false;
+  let cameraPointsAvailable = false;
   let showCameraOverlays = false;
+  let showCameraPoints = false;
   const retry = $('retry');
   const ctx = canvas.getContext('2d');
   const formatCount = new Intl.NumberFormat('en-US');
@@ -307,9 +328,17 @@ function openPreview(data) {
   const colors = [...(data.colors ?? defaultColors), '#263345'];
   const rgb = colors.map(color => [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16)));
   const emptyColor = [13, 20, 29];
-  const dimmedColors = [...rgb, [112, 134, 158]].map(color =>
-    color.map((value, channel) => Math.round(emptyColor[channel] * .55 + value * .45)),
-  );
+  const unknownColors = [...rgb, [112, 134, 158]];
+  let dimmedColors;
+  function updateUnknownOpacity() {
+    const percent = unknownOpacity.valueAsNumber;
+    const alpha = percent / 100;
+    $('unknown-opacity-value').textContent = `${percent}%`;
+    dimmedColors = unknownColors.map(color => color.map((value, channel) =>
+      Math.round(emptyColor[channel] * (1 - alpha) + value * alpha),
+    ));
+    orbitView?.setUnknownOpacity(alpha);
+  }
   const names = [...classes, 'Unknown'];
   const maskNames = { union: 'Camera ∪ LiDAR', camera: 'Camera', lidar: 'LiDAR' };
   const cameraOrder = ['CAM_FRONT_LEFT', 'CAM_FRONT', 'CAM_FRONT_RIGHT', 'CAM_BACK_LEFT', 'CAM_BACK', 'CAM_BACK_RIGHT'];
@@ -395,6 +424,7 @@ function openPreview(data) {
       try {
         orbitView = createOcc3DView(orbitCanvas, [nx, ny, nz], lower, resolution, rgb);
         if (!orbitView) throw new Error('WebGL instancing unavailable');
+        updateUnknownOpacity();
       } catch (error) {
         $('orbit-view').disabled = true;
         $('orbit-view').title = error.message;
@@ -409,6 +439,7 @@ function openPreview(data) {
     $('orbit-view').setAttribute('aria-pressed', String(is3d));
     for (const id of ['orbit-reset', 'orbit-top', 'orbit-hint']) $(id).hidden = !is3d;
     $('slice-control').hidden = is3d;
+    $('sampling-control').hidden = !is3d;
     $('object-box-option').hidden = !is3d;
     $('object-track-option').hidden = !is3d;
     $('slice-inspection').hidden = is3d;
@@ -450,7 +481,18 @@ function openPreview(data) {
       showObjectTracks.checked ? objectLines.tracks : noObjectLines);
   }
 
+  function renderVoxels() {
+    if (viewMode !== 'orbit' || !frameData) return;
+    const { shown, total } = orbitView.update(displayedVolume(), maskSelect.value,
+      showUnknown.checked, enabledClasses, voxelSampling.valueAsNumber);
+    $('orbit-count').hidden = false;
+    $('orbit-count').textContent = shown === total
+      ? `显示 ${formatCount.format(shown)} 个体素 / Visible voxels`
+      : `显示 ${formatCount.format(shown)} / ${formatCount.format(total)} 个体素（抽样显示 / Sampled for display）`;
+  }
+
   function renderFrame() {
+    unknownOpacity.disabled = !showUnknown.checked;
     $('legacy-unknown-note').hidden = !frameData || Boolean(displayedVolume().occupied_mask);
     if (!frameData) return;
     const is3d = viewMode === 'orbit';
@@ -463,13 +505,8 @@ function openPreview(data) {
       return;
     }
     $('stats-heading').textContent = 'Volume statistics / 体素统计';
-    const { shown, total } = orbitView.update(displayedVolume(), maskSelect.value,
-      showFree.checked, showUnknown.checked, enabledClasses);
+    renderVoxels();
     renderObjectOverlays();
-    $('orbit-count').hidden = false;
-    $('orbit-count').textContent = shown === total
-      ? `显示 ${formatCount.format(shown)} 个体素 / Visible voxels`
-      : `显示 ${formatCount.format(shown)} / ${formatCount.format(total)} 个体素（抽样显示 / Sampled for display）`;
     const volume = displayedVolume();
     counts = new Uint32Array(blank + 1);
     for (let i = 0; i < voxelCount; i++) counts[colorClass(volume, i, maskSelect.value)]++;
@@ -496,13 +533,13 @@ function openPreview(data) {
         counts[id]++;
         if (before && colorClass(before, offset, mask) !== colorClass(frameData, offset, mask)) changed++;
         let color = rgb[id];
-        if (id === blank) {
+        if (id === blank || id === free) {
           color = emptyColor;
         } else if (id === unknown) {
           const semantic = occ3dOccupiedSemantic(volume, offset);
           color = showUnknown.checked && (semantic === null || enabledClasses.has(semantic))
             ? dimmedColors[semantic ?? blank] : emptyColor;
-        } else if (id === free ? !showFree.checked : !enabledClasses.has(id)) {
+        } else if (!enabledClasses.has(id)) {
           color = emptyColor;
         }
         const pixel = (row * ny + col) * 4;
@@ -555,7 +592,7 @@ function openPreview(data) {
     const semantic = id === unknown ? occ3dOccupiedSemantic(volume, offset) : id;
     const hidden = id === unknown
       ? !showUnknown.checked || (semantic !== null && !enabledClasses.has(semantic))
-      : id === free ? !showFree.checked : !enabledClasses.has(id);
+      : id === free || (id < free && !enabledClasses.has(id));
     const center = [x, y, z].map((index, axis) => formatMeters.format(lower[axis] + (index + .5) * resolution));
     cursor.style.left = `${100 * (col + .5) / ny}%`;
     cursor.style.top = `${100 * (row + .5) / nx}%`;
@@ -696,13 +733,40 @@ function openPreview(data) {
     return false;
   }
 
+  function updateCameraPoints(img, camera) {
+    const src = showCameraPoints ? camera.points_src : null;
+    if (!src) {
+      img.hidden = true;
+      img.removeAttribute('src');
+      return;
+    }
+    if (img.getAttribute('src') !== src) {
+      img.hidden = true;
+      img.src = src;
+    }
+  }
+
+  function bindCameraPoints(img) {
+    img.addEventListener('load', () => { img.hidden = !showCameraPoints; });
+    img.addEventListener('error', () => { img.hidden = true; });
+  }
+
+  bindCameraPoints(cameraFullPoints);
+
   function syncCameraOverlays() {
     for (const control of cameraOverlayControls) {
       control.checked = cameraOverlayAvailable && showCameraOverlays;
       control.disabled = !cameraOverlayAvailable;
     }
+    for (const control of cameraPointControls) {
+      control.checked = cameraPointsAvailable && showCameraPoints;
+      control.disabled = !cameraPointsAvailable;
+    }
     for (const update of cameraThumbnails) update();
-    if (activeCamera) updateCameraImage(cameraFull, activeCamera);
+    if (activeCamera) {
+      updateCameraImage(cameraFull, activeCamera);
+      updateCameraPoints(cameraFullPoints, activeCamera);
+    }
   }
 
   function renderCameras(cameras) {
@@ -713,6 +777,7 @@ function openPreview(data) {
     grid.replaceChildren();
     cameraThumbnails.length = 0;
     cameraOverlayAvailable = entries.some(camera => camera.overlay_src);
+    cameraPointsAvailable = entries.some(camera => camera.points_src);
     $('cameras').hidden = entries.length === 0;
     $('camera-count').textContent = `${entries.length} camera${entries.length === 1 ? '' : 's'}`;
     const cameraRank = channel => {
@@ -723,6 +788,8 @@ function openPreview(data) {
     for (const camera of entries) {
       const button = document.createElement('button');
       const img = document.createElement('img');
+      const pointsImg = document.createElement('img');
+      const stack = document.createElement('span');
       const fallback = document.createElement('span');
       const text = document.createElement('span');
       const title = camera.channel.replace(/^CAM_/, '').replaceAll('_', ' ');
@@ -731,29 +798,38 @@ function openPreview(data) {
       img.alt = '';
       img.loading = 'lazy';
       img.decoding = 'async';
+      stack.className = 'camera-image-stack';
+      pointsImg.className = 'camera-points-layer';
+      pointsImg.alt = '';
+      pointsImg.setAttribute('aria-hidden', 'true');
+      pointsImg.hidden = true;
+      bindCameraPoints(pointsImg);
+      stack.append(img, pointsImg);
       fallback.className = 'camera-empty caption';
       fallback.textContent = 'Image unavailable';
       fallback.hidden = true;
       img.addEventListener('error', () => {
         if (fallBackToOriginal(img, camera)) return;
-        img.hidden = true;
+        stack.hidden = true;
         fallback.hidden = false;
         button.disabled = true;
       });
       cameraThumbnails.push(() => {
+        updateCameraPoints(pointsImg, camera);
         if (!updateCameraImage(img, camera)) return;
-        img.hidden = false;
+        stack.hidden = false;
         fallback.hidden = true;
         button.disabled = false;
       });
       text.className = 'camera-tag mono caption';
       text.textContent = title;
-      button.append(img, fallback, text);
+      button.append(stack, fallback, text);
       button.addEventListener('click', () => {
         activeCamera = camera;
         $('camera-title').textContent = title;
         cameraFull.alt = `${title} camera image`;
         updateCameraImage(cameraFull, activeCamera);
+        updateCameraPoints(cameraFullPoints, activeCamera);
         cameraDialog.showModal();
       });
       grid.append(button);
@@ -788,7 +864,22 @@ function openPreview(data) {
   nextButton.addEventListener('click', () => selectFrame(frameSelect.selectedIndex + 1));
   retry.addEventListener('click', () => loadFrame(frameIndex));
   height.addEventListener('input', renderSlice);
-  for (const control of [stageSelect, maskSelect, showFree, showUnknown]) control.addEventListener('change', renderFrame);
+  unknownOpacity.addEventListener('input', () => {
+    updateUnknownOpacity();
+    if (viewMode === 'slice') renderSlice();
+  });
+  updateUnknownOpacity();
+  let samplingPending = false;
+  voxelSampling.addEventListener('input', () => {
+    $('voxel-sampling-value').textContent = `${voxelSampling.value}%`;
+    if (samplingPending) return;
+    samplingPending = true;
+    requestAnimationFrame(() => {
+      samplingPending = false;
+      renderVoxels();
+    });
+  });
+  for (const control of [stageSelect, maskSelect, showUnknown]) control.addEventListener('change', renderFrame);
   for (const control of [showObjectBoxes, showObjectTracks]) control.addEventListener('change', renderObjectOverlays);
   $('slice-view').addEventListener('click', () => setView('slice'));
   $('orbit-view').addEventListener('click', () => setView('orbit'));
@@ -822,6 +913,12 @@ function openPreview(data) {
       syncCameraOverlays();
     });
   }
+  for (const control of cameraPointControls) {
+    control.addEventListener('change', () => {
+      showCameraPoints = control.checked;
+      syncCameraOverlays();
+    });
+  }
   cameraFull.addEventListener('error', () => {
     if (activeCamera) fallBackToOriginal(cameraFull, activeCamera);
   });
@@ -829,6 +926,8 @@ function openPreview(data) {
     if (cameraDialog.open) return;
     activeCamera = null;
     cameraFull.removeAttribute('src');
+    cameraFullPoints.hidden = true;
+    cameraFullPoints.removeAttribute('src');
   });
 
   updateHeight();

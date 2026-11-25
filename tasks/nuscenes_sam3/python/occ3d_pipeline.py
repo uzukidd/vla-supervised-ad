@@ -8,6 +8,7 @@ from pathlib import Path
 
 from shared.python.runtime import save_json
 from tasks.nuscenes_sam3.python.occ3d_grid import add_grid_args, grid_config
+from tasks.nuscenes_sam3.python.occ3d_modules import add_module_args, module_config
 
 
 def _parser():
@@ -30,6 +31,7 @@ def _parser():
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--work-dir', type=Path, required=True)
     add_grid_args(parser)
+    add_module_args(parser)
     return parser
 
 
@@ -119,6 +121,7 @@ def main(argv=None):
 
     try:
         grid_config(args.grid_lower, args.grid_upper, args.voxel_size)
+        modules = module_config(vars(args))
     except ValueError as error:
         parser.error(str(error))
 
@@ -164,7 +167,8 @@ def main(argv=None):
     print(f'OCC3D_STAGE preview {len(target_tokens)} frames across {len(scenes)} scenes', flush=True)
     occ3d_generator.preview(source, output, dataset, args.version, scenes, target_tokens=target_tokens,
                             occlusion=not args.no_occlusion, knn=args.knn, refine=args.refine,
-                            grid_lower=args.grid_lower, grid_upper=args.grid_upper, voxel_size=args.voxel_size)
+                            grid_lower=args.grid_lower, grid_upper=args.grid_upper, voxel_size=args.voxel_size,
+                            **modules)
     print(f'OCC3D_DONE {output}', flush=True)
     return 0
 

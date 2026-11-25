@@ -139,7 +139,7 @@ def validated_classes(rows, *, require_planes=True):
     return normalized
 
 
-def validated_config(raw,available,*,require_planes=True):
+def validated_config(raw,available,*,require_planes=True,versions=DATASET_VERSIONS):
     if not isinstance(raw,dict):raise ValueError('配置应为JSON对象')
     normalized=validated_classes(raw.get('classes'),require_planes=require_planes)
     scenes=raw.get('scenes')
@@ -154,7 +154,7 @@ def validated_config(raw,available,*,require_planes=True):
     total=sum(options[name]['frames'] for name in scenes)
     if start>=total:raise ValueError('起始帧超出了所选场景总帧数')
     version=raw.get('version','v1.0-mini')
-    if version not in DATASET_VERSIONS:raise ValueError('不支持的数据版本 / Unsupported dataset version')
+    if version not in versions:raise ValueError('不支持的数据版本 / Unsupported dataset version')
     config={'version':version,'classes':normalized,'scenes':sorted(scenes),'samples':count,'start_index':start}
     for name,default,positive in (('map_resolution',.2,True),('bev_resolution',.2,True),('bev_roi_size',100.,True),('max_edge',6.,True),('occupancy_resolution',.5,True)):
         value=raw.get(name,default)
@@ -559,7 +559,10 @@ class Generator:
         except (ValueError,OSError,RuntimeError) as error:
             raise ValueError('Occ3D 预览清单不完整 / Missing or invalid completed Occ3D preview manifest') from error
         dataset_root=manifest.get('dataset_root')
-        if not isinstance(dataset_root,str) or Path(dataset_root)!=self.dataset_dir:
+        dataset_id=manifest.get('dataset_id','nuscenes')
+        roots=getattr(self,'dataset_roots',{'nuscenes':self.dataset_dir})
+        expected=roots.get(dataset_id) if isinstance(dataset_id,str) else None
+        if expected is None or not isinstance(dataset_root,str) or Path(dataset_root)!=expected:
             raise ValueError('Occ3D 预览数据路径必须与生成器配置一致 / Occ3D preview dataset path must match the generator')
         return manifest
 
@@ -691,6 +694,9 @@ def handler_class(generator, *, page=None, occ3d_only=False):
                 if path=='/api/config':return self.json({**generator.bootstrap,'token':generator.token,'runs':generator.list_runs()})
                 if path=='/api/scenes':
                     version=parse_qs(urlsplit(self.path).query).get('version',[generator.bootstrap.get('version','v1.0-mini')])[0]
+                    if occ3d_only:
+                        dataset_id=parse_qs(urlsplit(self.path).query).get('dataset_id',['nuscenes'])[0]
+                        return self.json(generator.scenes_for(version, dataset_id=dataset_id))
                     return self.json(generator.scenes_for(version))
                 if path=='/api/state':return self.json({'runs':generator.list_runs()})
                 match=re.fullmatch(r'/api/runs/([A-Za-z0-9_-]+)/bev-scenes',path)

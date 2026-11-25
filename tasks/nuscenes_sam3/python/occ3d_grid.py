@@ -7,6 +7,7 @@ UPPER = (40., 40., 5.4)
 RESOLUTION = .4
 MAX_AXIS = 2048
 MAX_VOXELS = 8_000_000
+VLA_GRID_FRAME = 'vla_sample_ego'
 
 
 def grid_config(lower=LOWER, upper=UPPER, resolution=RESOLUTION):

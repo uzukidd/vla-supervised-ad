@@ -166,7 +166,7 @@
   <a class="skip" href="#sceneTitle">跳到场景设置</a>
   <header class="topbar">
     <div class="wrap">
-      <div class="identity"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Occ3D <span>nuScenes</span></div>
+      <div class="identity"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Occ3D <span>数据集生成器</span></div>
       <nav aria-label="页面导航"><a href="#sceneTitle">生成配置</a><a href="#taskTitle">任务状态</a><a href="#historyTitle">任务历史</a></nav>
     </div>
   </header>
@@ -175,7 +175,7 @@
     <div class="hero">
       <div>
         <h1>Occ3D 生成器</h1>
-        <p>从原始 nuScenes 场景生成三维占据预览，并将已完成的预览导出为数据集。</p>
+        <p>选择 nuScenes 或 VLA Bags 场景，生成三维占据预览并导出数据集。</p>
       </div>
       <span class="connection" id="connection" role="status">正在连接</span>
     </div>
@@ -190,6 +190,7 @@
           <header class="panel-head"><h2 id="sceneTitle">输入场景</h2><span class="muted small" id="sceneCount"></span></header>
           <div class="panel-body">
             <div class="scene-tools">
+              <label class="field">数据集<select class="control" id="dataset" disabled></select></label>
               <label class="field">数据集版本<select class="control mono" id="version" disabled></select></label>
               <label class="field">搜索场景<input class="control" id="sceneSearch" type="search" placeholder="名称、描述或分组" autocomplete="off" disabled></label>
             </div>
@@ -203,6 +204,7 @@
             <div class="scene-list" id="sceneList" role="group" aria-label="场景列表" aria-busy="true">
               <p class="empty">正在加载原始场景…</p>
             </div>
+            <p class="message small error" id="sceneWarning" role="status" hidden></p>
           </div>
           <div class="panel-foot summary" aria-live="polite">
             <span>已选 <strong id="selectedCount">0</strong> 个场景</span>
@@ -236,12 +238,20 @@
               <p class="muted small" id="gridSummary" aria-live="polite"></p>
             </div>
             <div class="processing">
-              <h3>后处理</h3>
+              <h3>处理模块</h3>
               <div class="checks">
                 <label class="check"><input id="occlusion" type="checkbox" checked> 遮挡推理</label>
                 <label class="check"><input id="knn" type="checkbox"> KNN 填补</label>
+                <label class="check"><input id="fps" type="checkbox"> FPS 最远点采样</label>
                 <label class="check"><input id="refine" type="checkbox" aria-describedby="refineHelp"> 图像细化</label>
               </div>
+              <div class="fields">
+                <label class="field">FPS 采样点数<input class="control mono" id="fps_points" type="number" min="1" max="1000000" step="1" value="20000" required></label>
+                <label class="field">KNN 邻居数<input class="control mono" id="knn_k" type="number" min="1" max="128" step="1" value="5" required></label>
+                <label class="field">KNN 搜索半径（m）<input class="control mono" id="knn_radius" type="number" min="0.000001" max="100" step="any" value="0.6" required></label>
+                <label class="field">KNN 最少邻居数<input class="control mono" id="knn_min_neighbors" type="number" min="1" max="5" step="1" value="3" required><small>不能超过 KNN 邻居数。</small></label>
+              </div>
+              <p class="muted small">FPS 在点云标注后、KNN 填补前执行。采样和填补参数仅在启用对应模块时生效。</p>
               <p class="muted small" id="refineHelp">图像细化需要开启遮挡推理。</p>
             </div>
           </div>
@@ -285,6 +295,18 @@
           </div>
         </section>
 
+        <section class="panel" aria-labelledby="configTitle">
+          <header class="panel-head"><h2 id="configTitle">生成配置文件</h2></header>
+          <div class="panel-body">
+            <div class="actions">
+              <button class="button" id="importConfig" type="button" disabled>导入 JSON</button>
+              <button class="button" id="exportConfig" type="button" disabled>导出 JSON</button>
+              <input id="configFile" type="file" accept=".json,application/json" hidden>
+            </div>
+            <p class="message small muted" id="configStatus" role="status" hidden></p>
+          </div>
+        </section>
+
         <section class="panel" aria-labelledby="exportTitle">
           <header class="panel-head"><h2 id="exportTitle">导出数据集</h2></header>
           <div class="panel-body">
@@ -313,8 +335,17 @@
     const statusLabel = status => statusNames[status] || status || '未知';
     const classColors = ['#428177', '#ad5e43', '#577fa5', '#9d6e9e', '#af883c', '#727c90'];
     const numberFormat = new Intl.NumberFormat('zh-CN');
+    const configFormat = 'occ3d-generator';
+    const configVersion = 1;
+    const generationFields = {
+      samples: 'samples', start_index: 'startIndex', device: 'device',
+      box_backend: 'boxBackend', box_score_threshold: 'boxScoreThreshold',
+      occlusion: 'occlusion', refine: 'refine', fps: 'fps', fps_points: 'fps_points',
+      knn: 'knn', knn_k: 'knn_k', knn_radius: 'knn_radius', knn_min_neighbors: 'knn_min_neighbors',
+    };
     const state = {
-      boot: null, scenes: [], selected: new Set(), sceneLoading: true, sceneError: '', sceneRequest: 0,
+      boot: null, datasets: [], scenes: [], selected: new Set(), selections: new Map(),
+      sceneLoading: true, sceneError: '', sceneRequest: 0, configImporting: false,
       runs: [], viewId: '', detail: null, exportSource: '', exportOptions: null,
       historyKey: null, action: '', revision: 0, detailRequest: 0, timer: null, polling: false,
     };
@@ -368,10 +399,26 @@
 
     const gridFields = [...'XYZ'].map(axis => [`grid${axis}Min`, `grid${axis}Max`]);
 
-    function readGrid() {
-      const grid_lower = gridFields.map(([id]) => $(id).valueAsNumber);
-      const grid_upper = gridFields.map(([, id]) => $(id).valueAsNumber);
-      const voxel_size = $('voxelSize').valueAsNumber;
+    function readGridFields() {
+      return {
+        grid_lower: gridFields.map(([id]) => $(id).valueAsNumber),
+        grid_upper: gridFields.map(([, id]) => $(id).valueAsNumber),
+        voxel_size: $('voxelSize').valueAsNumber,
+      };
+    }
+
+    function writeGrid(lower, upper, resolution) {
+      for (const [i, [min, max]] of gridFields.entries()) {
+        $(min).value = lower[i];
+        $(max).value = upper[i];
+      }
+      $('voxelSize').value = resolution;
+    }
+
+    function validateGrid({grid_lower, grid_upper, voxel_size}) {
+      if (![grid_lower, grid_upper].every(bound => Array.isArray(bound) && bound.length === 3 && bound.every(Number.isFinite))) {
+        throw new Error('网格上下界必须分别包含 X、Y、Z 三个有限数值。');
+      }
       if (!Number.isFinite(voxel_size) || voxel_size <= 0) throw new Error('体素边长必须大于 0。');
       const shape = grid_lower.map((lower, i) => {
         const cells = (grid_upper[i] - lower) / voxel_size;
@@ -389,7 +436,7 @@
 
     function renderGridSummary() {
       try {
-        const {shape, count} = readGrid();
+        const {shape, count} = validateGrid(readGridFields());
         $('gridSummary').textContent = `${shape.join(' × ')} · 每帧 ${count.toLocaleString()} 个体素`;
       } catch (error) {
         $('gridSummary').textContent = error.message;
@@ -405,9 +452,23 @@
       return {scenes, total, planned: valid ? Math.min(total - offset, limit || total) : 0};
     }
 
+    function unavailableScenes(names, scenes) {
+      if (!names.length) return [];
+      const available = new Set(scenes.filter(isAvailable).map(scene => scene.name));
+      return names.filter(name => !available.has(name));
+    }
+
+    function unavailableMessage(names) {
+      const visible = names.slice(0, 8).join('、');
+      return `场景不存在或数据不完整：${visible}${names.length > 8 ? `（共 ${names.length} 个）` : ''}。`;
+    }
+
     function updateControls() {
       const plan = framePlan();
-      if (state.boot && !state.sceneLoading && !state.sceneError) {
+      const scenesReady = state.boot && !state.sceneLoading && !state.sceneError;
+      const missing = scenesReady ? unavailableScenes([...state.selected], state.scenes) : [];
+      message('sceneWarning', missing.length ? `${unavailableMessage(missing)}请清空后重新选择。` : '');
+      if (scenesReady) {
         $('selectVisible').disabled = !visibleScenes().some(scene => isAvailable(scene) && !state.selected.has(scene.name));
         $('clearScenes').disabled = !state.selected.size;
       } else {
@@ -419,8 +480,10 @@
       }
       const active = state.runs.find(run => activeStatuses.has(run.status));
       const locked = !state.boot || Boolean(state.action) || Boolean(active);
-      $('startPreview').disabled = locked || !plan.scenes.length || state.sceneLoading || !!state.sceneError;
+      $('startPreview').disabled = locked || state.configImporting || !scenesReady || !plan.scenes.length || !!missing.length;
       $('startPreview').textContent = state.action === 'preview' ? '正在提交预览…' : '生成 Occ3D 预览';
+      $('importConfig').disabled = !state.boot || state.configImporting;
+      $('exportConfig').disabled = !state.boot || state.configImporting;
       $('exportRun').disabled = locked || !state.exportSource;
       $('exportRun').textContent = state.action === 'export' ? '正在提交导出…' : '导出 Occ3D 数据集';
       $('exportSource').disabled = !state.exportOptions?.length || !!state.action;
@@ -465,22 +528,48 @@
       updateControls();
     }
 
+    function selectDatasetVersions(version) {
+      const source = state.datasets.find(item => item.id === $('dataset').value);
+      const versions = source.versions.map(version => {
+        const option = element('option', version === 'vla' ? 'VLA Bags' : version);
+        option.value = version;
+        return option;
+      });
+      $('version').replaceChildren(...versions);
+      $('version').value = version ?? source.version;
+      $('version').disabled = versions.length < 2;
+    }
+
+    function sourceKey(datasetId, version) {
+      return JSON.stringify([datasetId, version]);
+    }
+
+    async function fetchScenes(datasetId, version) {
+      const data = await api(`/api/scenes?dataset_id=${encodeURIComponent(datasetId)}&version=${encodeURIComponent(version)}`);
+      if (!Array.isArray(data?.scenes) || data.version !== version || (data.dataset_id ?? 'nuscenes') !== datasetId ||
+          data.scenes.some(scene => typeof scene?.name !== 'string' || !Number.isSafeInteger(scene.frames) || scene.frames < 0)) {
+        throw new Error('接口返回的场景列表或版本无效。');
+      }
+      return data.scenes;
+    }
+
     async function loadScenes() {
+      const datasetId = $('dataset').value;
       const version = $('version').value;
+      const key = sourceKey(datasetId, version);
       const request = ++state.sceneRequest;
       state.sceneLoading = true;
       state.sceneError = '';
       state.scenes = [];
-      state.selected.clear();
-      $('startIndex').value = 0;
+      state.selected = state.selections.get(key) ?? new Set();
+      state.selections.set(key, state.selected);
       $('sceneSearch').disabled = true;
       message('taskError', '');
       renderScenes();
       try {
-        const data = await api(`/api/scenes?version=${encodeURIComponent(version)}`);
+        const scenes = await fetchScenes(datasetId, version);
         if (request !== state.sceneRequest) return;
-        if (!Array.isArray(data.scenes) || (data.version && data.version !== version)) throw new Error('接口返回的场景版本无效');
-        state.scenes = data.scenes;
+        state.scenes = scenes;
       } catch (error) {
         if (request !== state.sceneRequest) return;
         state.sceneError = `场景加载失败。${error.message}`;
@@ -526,45 +615,184 @@
       if (focus) name.focus();
     }
 
-    function readClasses() {
-      const rows = [...$('classRows').children];
-      if (!rows.length) throw new Error('请添加至少一个类别。');
+    function readClassFields() {
+      return [...$('classRows').children].map(row => Object.fromEntries(
+        ['name', 'display_name', 'color', 'prompts'].map(key => [key, row.querySelector(`[name="${key}"]`).value]),
+      ));
+    }
+
+    function validateClasses(rows) {
+      if (!Array.isArray(rows) || !rows.length || rows.length > 254) throw new Error('请设置 1 至 254 个类别。');
       const seen = new Set();
-      const classes = rows.map(row => {
-        const value = key => row.querySelector(`[name="${key}"]`).value.trim();
-        const name = value('name');
-        const displayName = value('display_name');
-        const prompts = value('prompts');
-        const normalized = name.toLowerCase();
-        if (!/^[a-z][a-z0-9_.-]{0,63}$/i.test(name) || ['unassigned', 'unlabeled', 'ignore'].includes(normalized)) {
+      return rows.map((row, i) => {
+        const {name, display_name, color, prompts} = row || {};
+        if (![name, display_name, color, prompts].every(value => typeof value === 'string')) {
+          throw new Error(`第 ${i + 1} 个类别的名称、显示名、颜色和提示词必须是文本。`);
+        }
+        const normalized = name.trim().toLowerCase();
+        if (!/^[a-z][a-z0-9_.-]{0,63}$/i.test(name.trim()) || ['unassigned', 'unlabeled', 'ignore'].includes(normalized)) {
           throw new Error(`类别名“${name}”无效。请使用以英文字母开头的类别名，避免使用保留名称。`);
         }
         if (seen.has(normalized)) throw new Error(`类别名“${name}”重复。`);
-        if (/[#=\r\n]/.test(prompts) || prompts.split('|').some(part => !part.trim())) {
-          throw new Error(`类别“${name}”的提示词格式无效。请填写提示词，用 | 分隔，避免使用 # 或 =。`);
+        if (display_name.length > 128 || /[\x00-\x1f]/.test(display_name)) {
+          throw new Error(`类别“${name}”的显示名不能超过 128 个字符或包含控制字符。`);
+        }
+        if (!/^#[0-9a-f]{6}$/i.test(color)) throw new Error(`类别“${name}”的颜色必须为 #RRGGBB。`);
+        if (prompts.length > 4000 || /[#=\r\n]/.test(prompts) || prompts.split('|').some(part => !part.trim())) {
+          throw new Error(`类别“${name}”的提示词必须为 1 至 4000 个字符。用 | 分隔，避免使用 # 或 =。`);
         }
         seen.add(normalized);
-        return {name, display_name: displayName, color: value('color'), prompts};
+        return {name: name.trim(), display_name: display_name.trim(), color: color.toLowerCase(), prompts: prompts.trim()};
       });
-      return classes;
     }
 
     function setDefaults(defaults, occ3dDefaults) {
-      $('samples').value = defaults.samples ?? 1;
-      $('startIndex').value = defaults.start_index ?? 0;
-      $('device').value = defaults.device ?? 'cuda';
-      $('boxBackend').value = defaults.box_backend ?? 'auto';
-      $('boxScoreThreshold').value = defaults.box_score_threshold ?? 0.3;
-      const processing = {...occ3dDefaults, ...defaults};
-      $('occlusion').checked = processing.occlusion ?? true;
-      $('knn').checked = processing.knn ?? false;
-      $('refine').checked = processing.refine ?? false;
+      const fallbacks = {
+        samples: 1, start_index: 0, device: 'cuda', box_backend: 'auto', box_score_threshold: 0.3,
+        occlusion: true, refine: false, fps: false, fps_points: 20000,
+        knn: false, knn_k: 5, knn_radius: 0.6, knn_min_neighbors: 3,
+      };
+      writeGenerationFields(Object.fromEntries(Object.keys(generationFields).map(
+        key => [key, defaults[key] ?? occ3dDefaults[key] ?? fallbacks[key]],
+      )));
+    }
+
+    function writeGenerationFields(settings) {
+      for (const [key, id] of Object.entries(generationFields)) {
+        const field = $(id);
+        if (field.type === 'checkbox') field.checked = settings[key];
+        else field.value = settings[key];
+      }
       syncRefinement();
+      syncKnnLimit();
+    }
+
+    function syncKnnLimit() {
+      const k = $('knn_k').valueAsNumber;
+      $('knn_min_neighbors').max = Number.isInteger(k) && k >= 1 && k <= 128 ? k : 128;
     }
 
     function syncRefinement() {
       $('refine').disabled = !$('occlusion').checked;
       if ($('refine').disabled) $('refine').checked = false;
+    }
+
+    function validateGeneration(settings) {
+      if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('缺少生成设置。');
+      const {dataset_id, version, scenes} = settings;
+      const source = state.datasets.find(item => item.id === dataset_id);
+      if (!source) throw new Error('当前服务不支持此配置的数据集。');
+      if (!source.versions.includes(version)) throw new Error('当前服务不支持此配置的数据集版本。');
+      if (!Array.isArray(scenes) || scenes.some(name => typeof name !== 'string' || !name.trim()) || new Set(scenes).size !== scenes.length) {
+        throw new Error('场景必须是互不重复的非空名称列表。');
+      }
+      if (!Number.isSafeInteger(settings.samples) || settings.samples < 0 ||
+          !Number.isSafeInteger(settings.start_index) || settings.start_index < 0) {
+        throw new Error('输出帧数上限和起始帧偏移必须是非负整数。');
+      }
+      if (!['cuda', 'cpu'].includes(settings.device)) throw new Error('计算设备无效。');
+      if (!['auto', 'reference', 'cuda', 'compatible'].includes(settings.box_backend)) throw new Error('检测框后端无效。');
+      if (!Number.isFinite(settings.box_score_threshold) || settings.box_score_threshold < 0 || settings.box_score_threshold > 1) {
+        throw new Error('检测框分数阈值必须在 0 至 1 之间。');
+      }
+      for (const key of ['occlusion', 'refine', 'fps', 'knn']) {
+        if (typeof settings[key] !== 'boolean') throw new Error(`模块选项 ${key} 必须为布尔值。`);
+      }
+      if (settings.refine && !settings.occlusion) throw new Error('图像细化需要开启遮挡推理。');
+      const {fps_points, knn_k, knn_radius, knn_min_neighbors} = settings;
+      if (!Number.isInteger(fps_points) || fps_points < 1 || fps_points > 1000000) throw new Error('FPS 采样点数必须是 1 至 1000000 之间的整数。');
+      if (!Number.isInteger(knn_k) || knn_k < 1 || knn_k > 128) throw new Error('KNN 邻居数必须是 1 至 128 之间的整数。');
+      if (!Number.isFinite(knn_radius) || knn_radius < 0.000001 || knn_radius > 100) throw new Error('KNN 搜索半径必须在 0.000001 至 100 m 之间。');
+      if (!Number.isInteger(knn_min_neighbors) || knn_min_neighbors < 1 || knn_min_neighbors > knn_k) {
+        throw new Error('KNN 最少邻居数必须是正整数，且不能超过 KNN 邻居数。');
+      }
+      const classes = validateClasses(settings.classes);
+      const {grid_lower, grid_upper, voxel_size} = validateGrid(settings);
+      const fields = Object.fromEntries(Object.keys(generationFields).map(key => [key, settings[key]]));
+      return {dataset_id, version, scenes: [...scenes], classes, grid_lower, grid_upper, voxel_size, ...fields};
+    }
+
+    function serializeGeneration() {
+      const fields = Object.fromEntries(Object.entries(generationFields).map(([key, id]) => {
+        const field = $(id);
+        return [key, field.type === 'checkbox' ? field.checked : field.type === 'number' ? field.valueAsNumber : field.value];
+      }));
+      return validateGeneration({
+        dataset_id: $('dataset').value, version: $('version').value, scenes: [...state.selected].sort(),
+        classes: readClassFields(), ...readGridFields(), ...fields,
+      });
+    }
+
+    function configStatus(text, error = false) {
+      $('configStatus').classList.toggle('error', error);
+      message('configStatus', text);
+    }
+
+    function exportGeneration() {
+      try {
+        const settings = serializeGeneration();
+        const json = JSON.stringify({format: configFormat, schema_version: configVersion, settings}, null, 2);
+        const url = URL.createObjectURL(new Blob([json, '\n'], {type: 'application/json'}));
+        const link = element('a');
+        link.href = url;
+        link.download = 'occ3d-generation.json';
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        configStatus('已导出生成配置。');
+      } catch (error) {
+        configStatus(`导出失败。${error.message}`, true);
+      }
+    }
+
+    async function importGeneration(file) {
+      if (!file || !state.boot || state.configImporting) return;
+      state.configImporting = true;
+      $('workspace').inert = true;
+      configStatus('正在验证配置和场景…');
+      updateControls();
+      try {
+        const text = await file.text();
+        let config;
+        try {
+          config = JSON.parse(text);
+        } catch {
+          throw new Error('文件不是有效的 JSON。');
+        }
+        if (config?.format !== configFormat || config.schema_version !== configVersion) {
+          throw new Error('不支持的 Occ3D 生成配置格式或版本。');
+        }
+        const settings = validateGeneration(config.settings);
+        const scenes = await fetchScenes(settings.dataset_id, settings.version);
+        const missing = unavailableScenes(settings.scenes, scenes);
+        if (missing.length) throw new Error(unavailableMessage(missing));
+        // Commit after validation, invalidating any pending scene load for the old selection.
+        state.sceneRequest++;
+        $('dataset').value = settings.dataset_id;
+        selectDatasetVersions(settings.version);
+        state.scenes = scenes;
+        state.selected = new Set(settings.scenes);
+        state.selections.set(sourceKey(settings.dataset_id, settings.version), state.selected);
+        state.sceneLoading = false;
+        state.sceneError = '';
+        $('sceneSearch').value = '';
+        $('sceneSearch').disabled = false;
+        writeGenerationFields(settings);
+        writeGrid(settings.grid_lower, settings.grid_upper, settings.voxel_size);
+        $('classRows').replaceChildren();
+        settings.classes.forEach(row => addClass(row));
+        message('taskError', '');
+        renderGridSummary();
+        renderScenes();
+        configStatus(`已导入生成配置（${settings.scenes.length} 个场景）。`);
+      } catch (error) {
+        configStatus(`导入失败，配置未更改。${error.message}`, true);
+      } finally {
+        state.configImporting = false;
+        $('workspace').inert = false;
+        updateControls();
+      }
     }
 
     function runSummary() {
@@ -812,15 +1040,18 @@
             !Array.isArray(config.runs) || typeof config.token !== 'string' || !config.versions.includes(config.version)) {
           throw new Error('接口未返回完整的 Occ3D 配置');
         }
-        const versionOptions = config.versions.map(version => {
-          const option = element('option', version);
-          option.value = version;
+        state.datasets = config.datasets ?? [{id: 'nuscenes', label: 'nuScenes', versions: config.versions, version: config.version}];
+        $('dataset').replaceChildren(...state.datasets.map(source => {
+          const option = element('option', source.label);
+          option.value = source.id;
           return option;
-        });
-        $('version').replaceChildren(...versionOptions);
-        $('version').value = config.version;
+        }));
+        $('dataset').value = config.dataset_id ?? 'nuscenes';
+        $('dataset').disabled = state.datasets.length < 2;
+        selectDatasetVersions(config.version);
         state.scenes = config.scenes;
-        state.selected.clear();
+        state.selected = new Set();
+        state.selections.set(sourceKey($('dataset').value, $('version').value), state.selected);
         setDefaults(config.defaults || {}, config.occ3d_defaults || {});
         $('classRows').replaceChildren();
         config.classes.forEach(row => addClass(row));
@@ -828,15 +1059,10 @@
         $('exportRoot').textContent = config.occ3d_dataset_root || '';
         $('rootRow').hidden = !config.occ3d_dataset_root;
         const grid = config.defaults_grid;
-        for (const [i, [min, max]] of gridFields.entries()) {
-          $(min).value = grid.lower[i];
-          $(max).value = grid.upper[i];
-        }
-        $('voxelSize').value = grid.resolution;
+        writeGrid(grid.lower, grid.upper, grid.resolution);
         state.boot = config;
         renderGridSummary();
         state.sceneLoading = false;
-        $('version').disabled = false;
         $('sceneSearch').disabled = false;
         setRuns(config.runs);
         renderScenes();
@@ -857,28 +1083,19 @@
       event.preventDefault();
       if ($('startPreview').disabled) return;
       try {
-        const {scenes, planned} = framePlan();
-        if (!planned) throw new Error('请检查帧数与起始偏移。起始偏移必须小于所选场景的总帧数。');
-        const classes = readClasses();
-        const {grid_lower, grid_upper, voxel_size} = readGrid();
-        submitRun('preview', '/api/start', {
-          version: $('version').value,
-          scenes: scenes.map(scene => scene.name),
-          samples: $('samples').valueAsNumber,
-          start_index: $('startIndex').valueAsNumber,
-          classes,
-          device: $('device').value,
-          box_score_threshold: $('boxScoreThreshold').valueAsNumber,
-          box_backend: $('boxBackend').value,
-          grid_lower, grid_upper, voxel_size,
-          
-          occlusion: $('occlusion').checked,
-          knn: $('knn').checked,
-          refine: $('refine').checked,
-        }, 'taskError');
+        const settings = serializeGeneration();
+        if ((settings.fps || settings.knn) && !Object.hasOwn(state.boot.defaults ?? {}, 'fps_points')) {
+          throw new Error('当前服务还未加载 FPS 和可调 KNN。请重启 Occ3D 生成器后再提交任务。');
+        }
+        if (!framePlan().planned) throw new Error('请检查帧数与起始偏移。起始偏移必须小于所选场景的总帧数。');
+        submitRun('preview', '/api/start', settings, 'taskError');
       } catch (error) {
         message('taskError', error.message);
       }
+    });
+    $('dataset').addEventListener('change', () => {
+      selectDatasetVersions();
+      loadScenes();
     });
     $('version').addEventListener('change', loadScenes);
     $('retryScenes').addEventListener('click', loadScenes);
@@ -903,7 +1120,15 @@
     $('samples').addEventListener('input', updateControls);
     $('startIndex').addEventListener('input', updateControls);
     $('occlusion').addEventListener('change', syncRefinement);
+    $('knn_k').addEventListener('input', syncKnnLimit);
     $('addClass').addEventListener('click', () => addClass({}, true));
+    $('exportConfig').addEventListener('click', exportGeneration);
+    $('importConfig').addEventListener('click', () => $('configFile').click());
+    $('configFile').addEventListener('change', event => {
+      const file = event.target.files[0];
+      event.target.value = '';
+      importGeneration(file);
+    });
     $('historyList').addEventListener('click', event => {
       const row = event.target.closest('[data-run]');
       if (row) viewRun(row.dataset.run, true);

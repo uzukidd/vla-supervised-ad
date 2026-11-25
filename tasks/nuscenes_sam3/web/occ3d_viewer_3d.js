@@ -22,9 +22,8 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
   const [nx, ny, nz] = shape;
   const voxelCount = nx * ny * nz;
   const free = 17;
-  const unknown = 18;
-  const limits = [350_000, 24_000, 24_000]; // Occupied, free, and unknown display limits.
-  const unknownCubeAlpha = 30;
+  const unknown = OCC3D_UNKNOWN;
+  let unknownOpacity = .12;
   const unknownFallbackColor = [112, 134, 158];
   const stride = 16; // Three float32 coordinates followed by four normalized color bytes.
   const zeroCounts = { shown: 0, total: 0 };
@@ -83,12 +82,11 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
       ${attribute} vec3 a_center;
       ${attribute} vec4 a_color;
       uniform mat4 u_matrix;
-      uniform float u_pointSize;
+      uniform float u_opacity;
       ${webgl2 ? 'out' : 'varying'} mediump vec4 v_color;
       void main() {
         gl_Position = u_matrix * vec4(a_center + a_vertex.xyz, 1.0);
-        gl_PointSize = u_pointSize;
-        v_color = vec4(a_color.rgb * a_vertex.w, a_color.a);
+        v_color = vec4(a_color.rgb * a_vertex.w, a_color.a * u_opacity);
       }`);
     const fragment = shader(gl.FRAGMENT_SHADER, `${version}
       precision mediump float;
@@ -124,10 +122,9 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     const cubeVertices = gl.createBuffer();
     const cubeIndices = gl.createBuffer();
     const cubes = gl.createBuffer();
-    const points = gl.createBuffer();
     const unknownCubes = gl.createBuffer();
     const lineBuffers = objectLineStreams.map(() => gl.createBuffer());
-    if (!cubeVertices || !cubeIndices || !cubes || !points || !unknownCubes || lineBuffers.some(buffer => !buffer)) {
+    if (!cubeVertices || !cubeIndices || !cubes || !unknownCubes || lineBuffers.some(buffer => !buffer)) {
       throw new Error('Could not allocate WebGL buffers.');
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, cubeVertices);
@@ -140,12 +137,12 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     gl.enable(gl.CULL_FACE);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     return {
-      program, cubeVertices, cubeIndices, cubes, points, unknownCubes, lineBuffers, divisor, drawCubes,
+      program, cubeVertices, cubeIndices, cubes, unknownCubes, lineBuffers, divisor, drawCubes,
       vertex: gl.getAttribLocation(program, 'a_vertex'),
       center: gl.getAttribLocation(program, 'a_center'),
       color: gl.getAttribLocation(program, 'a_color'),
       matrix: gl.getUniformLocation(program, 'u_matrix'),
-      pointSize: gl.getUniformLocation(program, 'u_pointSize'),
+      opacity: gl.getUniformLocation(program, 'u_opacity'),
     };
   }
 
@@ -174,30 +171,28 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     };
   }
 
-  function buildGeometry(volume, mask, showFree, showUnknown, classBits) {
-    function labelAt(index) {
-      const id = occ3dVoxelClass(volume, index, mask);
-      if (id === OCC3D_BLANK) return -1;
-      if (id === unknown) {
+  function buildGeometry(volume, mask, showUnknown, classBits, percent) {
+    function isEnabled(label, index) {
+      if (label === unknown) {
         const semantic = occ3dOccupiedSemantic(volume, index);
-        return showUnknown && (semantic === null || (classBits & (1 << semantic))) ? unknown : -1;
+        return showUnknown && (semantic === null || (classBits & (1 << semantic)));
       }
-      if (id === free) return showFree ? free : -1;
-      return (classBits & (1 << id)) ? id : -1;
+      return (classBits & (1 << label)) !== 0;
     }
-    const groupOf = label => label < free ? 0 : label === free ? 1 : 2;
-    const totals = [0, 0, 0];
+    const totals = [0, 0];
+    const enabledTotals = [0, 0];
     for (let i = 0; i < voxelCount; i++) {
-      const label = labelAt(i);
-      if (label >= 0) totals[groupOf(label)]++;
+      const label = occ3dVoxelClass(volume, i, mask);
+      if (label === OCC3D_BLANK || label === free) continue;
+      const group = label === unknown ? 1 : 0;
+      totals[group]++;
+      if (isEnabled(label, i)) enabledTotals[group]++;
     }
-    const counts = totals.map((total, i) => Math.min(total, limits[i]));
-    const cubes = makeStream(counts[0]);
-    const points = makeStream(counts[1]);
-    const unknownCubes = makeStream(counts[2]);
+    const counts = totals.map(total => Math.round(total * percent / 100));
+    const streams = counts.map((count, group) => makeStream(Math.min(count, enabledTotals[group])));
+    const [cubes, unknownCubes] = streams;
 
-    // Sample one voxel per interval in each eligible stream. Jitter the sample
-    // inside the interval so regular strides cannot erase entire rows or layers.
+    // Sample from the full streams so visibility toggles leave sample positions fixed.
     function chooseOrdinal(group, slot) {
       if (totals[group] === counts[group]) return slot;
       const start = Math.floor(slot * totals[group] / counts[group]);
@@ -205,37 +200,40 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
       const hash = Math.imul(slot + 1, 0x45d9f3b);
       return start + (((hash ^ (hash >>> 16)) >>> 0) % (end - start));
     }
-    const visited = [0, 0, 0];
-    const written = [0, 0, 0];
+    const visited = [0, 0];
+    const sampled = [0, 0];
+    const written = [0, 0];
     const next = counts.map((count, group) => count ? chooseOrdinal(group, 0) : -1);
     for (let i = 0; i < voxelCount; i++) {
-      const label = labelAt(i);
-      if (label < 0) continue;
-      const group = groupOf(label);
+      const label = occ3dVoxelClass(volume, i, mask);
+      if (label === OCC3D_BLANK || label === free) continue;
+      const group = label === unknown ? 1 : 0;
       if (visited[group]++ !== next[group]) continue;
+      sampled[group]++;
+      next[group] = sampled[group] < counts[group] ? chooseOrdinal(group, sampled[group]) : -1;
+      if (!isEnabled(label, i)) continue;
       const slot = written[group]++;
       if (group === 0) cubes.write(slot, i, label);
-      else if (group === 1) points.write(slot, i, label, 135);
       else {
         const semantic = occ3dOccupiedSemantic(volume, i);
         const color = semantic === null ? unknownFallbackColor : colors[semantic];
-        unknownCubes.write(slot, i, label, unknownCubeAlpha, color);
+        unknownCubes.write(slot, i, label, 255, color);
       }
-      next[group] = written[group] < counts[group] ? chooseOrdinal(group, written[group]) : -1;
     }
+    streams.forEach((stream, group) => { stream.count = written[group]; });
     return {
-      cubes, points, unknownCubes,
-      shown: cubes.count + points.count + unknownCubes.count,
-      total: totals[0] + totals[1] + totals[2],
+      cubes, unknownCubes,
+      shown: written[0] + written[1],
+      total: enabledTotals[0] + enabledTotals[1],
     };
   }
 
   function upload() {
     if (!resources || !packed) return;
-    for (const kind of ['cubes', 'points', 'unknownCubes']) {
+    for (const kind of ['cubes', 'unknownCubes']) {
       if (!packed[kind].count) continue;
       gl.bindBuffer(gl.ARRAY_BUFFER, resources[kind]);
-      gl.bufferData(gl.ARRAY_BUFFER, packed[kind].buffer, gl.DYNAMIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(packed[kind].buffer, 0, packed[kind].count * stride), gl.DYNAMIC_DRAW);
     }
   }
 
@@ -264,7 +262,7 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     draw();
   }
 
-  function update(volume, mask, showFree, showUnknown, enabledClasses) {
+  function update(volume, mask, showUnknown, enabledClasses, percent = 100) {
     if (!volume || ![volume.semantics, volume.mask_lidar, volume.mask_camera]
       .every(field => field && field.length === voxelCount)) {
       selection = packed = null;
@@ -276,14 +274,19 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
       if (enabledClasses.has(id)) classBits |= (1 << id);
     }
     if (!selection || selection.volume !== volume || selection.mask !== mask
-        || selection.showFree !== showFree || selection.showUnknown !== showUnknown
+        || selection.showUnknown !== showUnknown || selection.percent !== percent
         || selection.classBits !== classBits) {
-      packed = buildGeometry(volume, mask, showFree, showUnknown, classBits);
-      selection = { volume, mask, showFree, showUnknown, classBits };
+      packed = buildGeometry(volume, mask, showUnknown, classBits, percent);
+      selection = { volume, mask, showUnknown, classBits, percent };
       upload();
     }
     draw();
     return { shown: packed.shown, total: packed.total };
+  }
+
+  function setUnknownOpacity(value) {
+    unknownOpacity = Math.min(1, Math.max(0, value));
+    draw();
   }
 
   function basis() {
@@ -369,29 +372,20 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     if (!packed?.shown && !hasObjectLines) return;
     gl.useProgram(resources.program);
     gl.uniformMatrix4fv(resources.matrix, false, project(width / height));
-    gl.uniform1f(resources.pointSize, Math.max(1, 1.5 * scale));
-    if (packed?.points.count) {
-      // Draw translucent context first so an opaque occupied cube always wins.
-      gl.depthMask(false);
-      gl.enable(gl.BLEND);
-      gl.disableVertexAttribArray(resources.vertex);
-      gl.vertexAttrib4f(resources.vertex, 0, 0, 0, 1);
-      bindStream(resources.points, 0);
-      gl.drawArrays(gl.POINTS, 0, packed.points.count);
-      gl.disable(gl.BLEND);
-      gl.depthMask(true);
-    }
+    gl.uniform1f(resources.opacity, 1);
     if (packed && (packed.cubes.count || packed.unknownCubes.count)) {
       gl.bindBuffer(gl.ARRAY_BUFFER, resources.cubeVertices);
       gl.enableVertexAttribArray(resources.vertex);
       gl.vertexAttribPointer(resources.vertex, 4, gl.FLOAT, false, 0, 0);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, resources.cubeIndices);
-      if (packed.unknownCubes.count) {
+      if (packed.unknownCubes.count && unknownOpacity > 0) {
         // Draw unknown context beneath the occupied geometry so it stays legible.
         gl.depthMask(false);
         gl.enable(gl.BLEND);
         bindStream(resources.unknownCubes, 1);
+        gl.uniform1f(resources.opacity, unknownOpacity);
         resources.drawCubes(gl.TRIANGLES, 36, gl.UNSIGNED_BYTE, 0, packed.unknownCubes.count);
+        gl.uniform1f(resources.opacity, 1);
         gl.disable(gl.BLEND);
         gl.depthMask(true);
       }
@@ -477,5 +471,5 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     }
   });
   draw();
-  return { update, setObjectLines, draw, reset, top };
+  return { update, setObjectLines, setUnknownOpacity, draw, reset, top };
 }

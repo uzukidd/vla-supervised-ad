@@ -267,7 +267,7 @@ def _camera_evidence(cameras, raw, shape, occupied, lidar_free, occlusion):
     return observed
 
 
-def _refinement(cameras, raw, lidar_origin, shape, semantics, occupied, direct):
+def _refinement(cameras, raw, lidar_groups, shape, semantics, occupied, direct):
     proposed = np.zeros_like(occupied)
     anchors = direct.copy()
     for camera in cameras:
@@ -299,7 +299,8 @@ def _refinement(cameras, raw, lidar_origin, shape, semantics, occupied, direct):
     # Independent LiDAR traversal corroborates the proposed free space. Raw
     # returns still block this trace even where the source cloud has no label.
     measured_free = np.zeros_like(occupied)
-    _trace(lidar_origin, raw, shape, direct, traversed=measured_free)
+    for origin, returns in lidar_groups:
+        _trace(origin, returns, shape, direct, traversed=measured_free)
     return candidates & measured_free
 
 
@@ -321,7 +322,8 @@ def _ego_roof_cells(shape, lower, resolution, roof_bounds, sensor_origins):
 
 
 def visibility(semantics, occupied, raw_points, lidar_origin, cameras, lower, resolution, *,
-               occlusion=True, refine=False, include_occupied_mask=False, exclude_ego_roof=False):
+               occlusion=True, refine=False, include_occupied_mask=False, exclude_ego_roof=False,
+               lidar_origins=None):
     """Return an Occ3D semantics volume and Boolean LiDAR and camera masks.
 
     Raw returns and physical sensor poses are in the grid's ego frame. Each
@@ -346,7 +348,15 @@ def visibility(semantics, occupied, raw_points, lidar_origin, cameras, lower, re
     origin = (lidar_origin - lower) / resolution
     shape = occupied.shape
     raw = _points(raw_points)
-    raw = raw[np.isfinite(raw).all(axis=1)]
+    valid_returns = np.isfinite(raw).all(axis=1)
+    if lidar_origins is not None:
+        lidar_origins = np.asarray(lidar_origins, dtype=np.float64)
+        if lidar_origins.shape != raw.shape or not np.isfinite(lidar_origins).all():
+            raise ValueError('lidar_origins must contain one finite XYZ origin per raw point')
+        if exclude_ego_roof:
+            raise ValueError('The nuScenes roof filter requires a single LiDAR origin')
+        lidar_origins = (lidar_origins[valid_returns] - lower) / resolution
+    raw = raw[valid_returns]
     cameras = list(cameras)
     excluded = None
     if exclude_ego_roof:
@@ -376,13 +386,22 @@ def visibility(semantics, occupied, raw_points, lidar_origin, cameras, lower, re
     occupied |= direct
     views = [_camera(record, lower, resolution, raw) for record in cameras]
 
-    if refine:
-        removed = _refinement(views, raw, origin, shape, semantics, occupied, direct)
-        occupied[removed] = False
-    if occlusion:
-        lidar_free, mask_lidar = _lidar_evidence(origin, raw, shape, occupied)
+    if lidar_origins is None:
+        groups = [(origin, raw)]
     else:
-        lidar_free = np.zeros_like(occupied)
+        origins, source_ids = np.unique(lidar_origins, axis=0, return_inverse=True)
+        groups = [(sensor, raw[source_ids == index]) for index, sensor in enumerate(origins)]
+    if refine:
+        removed = _refinement(views, raw, groups, shape, semantics, occupied, direct)
+        occupied[removed] = False
+    lidar_free = np.zeros_like(occupied)
+    if occlusion:
+        mask_lidar = np.zeros_like(occupied)
+        for sensor, returns in groups:
+            free, observed = _lidar_evidence(sensor, returns, shape, occupied)
+            lidar_free |= free
+            mask_lidar |= observed
+    else:
         mask_lidar = direct
     if excluded is not None:
         lidar_free[excluded] = False
@@ -390,11 +409,8 @@ def visibility(semantics, occupied, raw_points, lidar_origin, cameras, lower, re
     mask_camera = _camera_evidence(views, raw, shape, occupied, lidar_free, occlusion)
     if excluded is not None:
         mask_camera[excluded] = False
-    # Even with independent corroboration, refined free still needs an export
-    # visibility mask from the final sensor passes.
-    output = np.zeros_like(semantics)
-    visible = occupied & (mask_lidar | mask_camera)
-    output[visible] = semantics[visible]
+    # Occupied classes come from the scene vote. The masks store visibility separately.
+    output = np.where(occupied, semantics, 0)
     output[lidar_free] = FREE
     result = {
         "semantics": output.reshape(shape),
