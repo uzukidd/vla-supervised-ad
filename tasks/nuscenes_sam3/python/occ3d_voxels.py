@@ -42,6 +42,13 @@ def _inside(points, lower, upper):
     return ((points >= lower) & (points < upper)).all(axis=1)
 
 
+def _voxel_cells(points, lower, upper, resolution, shape):
+    valid = _inside(points, lower, upper)
+    cells = np.floor((points[valid] - lower) / resolution).astype(np.intp)
+    cells = np.minimum(cells, np.asarray(shape) - 1)  # rounding immediately below upper
+    return _flat_cells(cells, shape), valid
+
+
 def voxelize(sources, lower, upper, resolution):
     """Return uint8 semantics and Boolean occupancy, both indexed as [X, Y, Z].
 
@@ -68,12 +75,9 @@ def voxelize(sources, lower, upper, resolution):
             raise ValueError("source labels must be an integer vector aligned with points")
         if np.any((labels < 0) | ((labels >= FREE) & (labels != UNKNOWN))):
             raise ValueError("source labels must be occupied IDs 0–16 or unknown ID 255")
-        valid = _inside(xyz, lower, upper)
-        if not valid.any():
+        flat, valid = _voxel_cells(xyz, lower, upper, resolution, shape)
+        if not flat.size:
             continue
-        cells = np.floor((xyz[valid] - lower) / resolution).astype(np.intp)
-        cells = np.minimum(cells, np.asarray(shape) - 1)  # rounding immediately below upper
-        flat = _flat_cells(cells, shape)
         labels = labels[valid]
         occupied[flat] = True
         semantics[flat] = 0
@@ -323,7 +327,7 @@ def _ego_roof_cells(shape, lower, resolution, roof_bounds, sensor_origins):
 
 def visibility(semantics, occupied, raw_points, lidar_origin, cameras, lower, resolution, *,
                occlusion=True, refine=False, include_occupied_mask=False, exclude_ego_roof=False,
-               lidar_origins=None):
+               lidar_origins=None, voted_free=None):
     """Return an Occ3D semantics volume and Boolean LiDAR and camera masks.
 
     Raw returns and physical sensor poses are in the grid's ego frame. Each
@@ -384,6 +388,14 @@ def visibility(semantics, occupied, raw_points, lidar_origin, cameras, lower, re
     in_grid = _inside(raw, 0, shape)
     direct[_flat_cells(np.floor(raw[in_grid]).astype(np.intp), shape)] = True
     occupied |= direct
+    if voted_free is not None:
+        voted_free = np.asarray(voted_free, dtype=bool)
+        if voted_free.shape != shape:
+            raise ValueError('Voted free mask must match the output grid')
+        voted_free = voted_free.ravel().copy()
+        if excluded is not None:
+            voted_free[excluded] = False
+        occupied[voted_free] = False
     views = [_camera(record, lower, resolution, raw) for record in cameras]
 
     if lidar_origins is None:
@@ -409,6 +421,11 @@ def visibility(semantics, occupied, raw_points, lidar_origin, cameras, lower, re
     mask_camera = _camera_evidence(views, raw, shape, occupied, lidar_free, occlusion)
     if excluded is not None:
         mask_camera[excluded] = False
+    if voted_free is not None:
+        # Apply temporal background evidence after the per-frame visibility pass.
+        occupied[voted_free] = False
+        lidar_free |= voted_free
+        mask_lidar = mask_lidar | voted_free
     # Occupied classes come from the scene vote. The masks store visibility separately.
     output = np.where(occupied, semantics, 0)
     output[lidar_free] = FREE

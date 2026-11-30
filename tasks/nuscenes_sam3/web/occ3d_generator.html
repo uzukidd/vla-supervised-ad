@@ -243,11 +243,13 @@
                 <label class="check"><input id="occlusion" type="checkbox" checked> 遮挡推理</label>
                 <label class="check"><input id="knn" type="checkbox"> KNN 填补</label>
                 <label class="check"><input id="fps" type="checkbox"> FPS 最远点采样</label>
+                <label class="check"><input id="occupancy_vote" type="checkbox"> 占据投票</label>
                 <label class="check"><input id="refine" type="checkbox" aria-describedby="refineHelp"> 图像细化</label>
               </div>
               <div class="fields">
                 <label class="field">FPS 采样点数<input class="control mono" id="fps_points" type="number" min="1" max="1000000" step="1" value="20000" required></label>
-                <label class="field">KNN 邻居数<input class="control mono" id="knn_k" type="number" min="1" max="128" step="1" value="5" required></label>
+                <label class="field">占据投票空闲帧阈值（%）<input class="control mono" id="occupancy_vote_percent" type="number" min="0" max="100" step="any" value="50" required><small>实际射线穿过的空闲帧数 / 全部融合帧数，严格超过此值标 free。</small></label>
+                 <label class="field">KNN 邻居数<input class="control mono" id="knn_k" type="number" min="1" max="128" step="1" value="5" required></label>
                 <label class="field">KNN 搜索半径（m）<input class="control mono" id="knn_radius" type="number" min="0.000001" max="100" step="any" value="0.6" required></label>
                 <label class="field">KNN 最少邻居数<input class="control mono" id="knn_min_neighbors" type="number" min="1" max="5" step="1" value="3" required><small>不能超过 KNN 邻居数。</small></label>
               </div>
@@ -342,6 +344,7 @@
       box_backend: 'boxBackend', box_score_threshold: 'boxScoreThreshold',
       occlusion: 'occlusion', refine: 'refine', fps: 'fps', fps_points: 'fps_points',
       knn: 'knn', knn_k: 'knn_k', knn_radius: 'knn_radius', knn_min_neighbors: 'knn_min_neighbors',
+      occupancy_vote: 'occupancy_vote', occupancy_vote_percent: 'occupancy_vote_percent',
     };
     const state = {
       boot: null, datasets: [], scenes: [], selected: new Set(), selections: new Map(),
@@ -651,6 +654,7 @@
         samples: 1, start_index: 0, device: 'cuda', box_backend: 'auto', box_score_threshold: 0.3,
         occlusion: true, refine: false, fps: false, fps_points: 20000,
         knn: false, knn_k: 5, knn_radius: 0.6, knn_min_neighbors: 3,
+        occupancy_vote: false, occupancy_vote_percent: 50,
       };
       writeGenerationFields(Object.fromEntries(Object.keys(generationFields).map(
         key => [key, defaults[key] ?? occ3dDefaults[key] ?? fallbacks[key]],
@@ -695,10 +699,13 @@
       if (!Number.isFinite(settings.box_score_threshold) || settings.box_score_threshold < 0 || settings.box_score_threshold > 1) {
         throw new Error('检测框分数阈值必须在 0 至 1 之间。');
       }
-      for (const key of ['occlusion', 'refine', 'fps', 'knn']) {
+      for (const key of ['occlusion', 'refine', 'fps', 'knn', 'occupancy_vote']) {
         if (typeof settings[key] !== 'boolean') throw new Error(`模块选项 ${key} 必须为布尔值。`);
       }
       if (settings.refine && !settings.occlusion) throw new Error('图像细化需要开启遮挡推理。');
+      if (!Number.isFinite(settings.occupancy_vote_percent) || settings.occupancy_vote_percent < 0 || settings.occupancy_vote_percent > 100) {
+        throw new Error('占据投票阈值必须在 0 至 100% 之间。');
+      }
       const {fps_points, knn_k, knn_radius, knn_min_neighbors} = settings;
       if (!Number.isInteger(fps_points) || fps_points < 1 || fps_points > 1000000) throw new Error('FPS 采样点数必须是 1 至 1000000 之间的整数。');
       if (!Number.isInteger(knn_k) || knn_k < 1 || knn_k > 128) throw new Error('KNN 邻居数必须是 1 至 128 之间的整数。');
@@ -763,7 +770,8 @@
         if (config?.format !== configFormat || config.schema_version !== configVersion) {
           throw new Error('不支持的 Occ3D 生成配置格式或版本。');
         }
-        const settings = validateGeneration(config.settings);
+        // Version 1 configs saved before occupancy voting had neither field.
+        const settings = validateGeneration({occupancy_vote: false, occupancy_vote_percent: 50, ...config.settings});
         const scenes = await fetchScenes(settings.dataset_id, settings.version);
         const missing = unavailableScenes(settings.scenes, scenes);
         if (missing.length) throw new Error(unavailableMessage(missing));
@@ -1086,6 +1094,9 @@
         const settings = serializeGeneration();
         if ((settings.fps || settings.knn) && !Object.hasOwn(state.boot.defaults ?? {}, 'fps_points')) {
           throw new Error('当前服务还未加载 FPS 和可调 KNN。请重启 Occ3D 生成器后再提交任务。');
+        }
+        if (settings.occupancy_vote && !Object.hasOwn(state.boot.defaults ?? {}, 'occupancy_vote_percent')) {
+          throw new Error('当前服务还未加载占据投票。请重启 Occ3D 生成器后再提交任务。');
         }
         if (!framePlan().planned) throw new Error('请检查帧数与起始偏移。起始偏移必须小于所选场景的总帧数。');
         submitRun('preview', '/api/start', settings, 'taskError');

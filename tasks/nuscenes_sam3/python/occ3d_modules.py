@@ -7,6 +7,7 @@ import numpy as np
 MODULE_DEFAULTS = {
     'fps': False, 'fps_points': 20_000,
     'knn_k': 5, 'knn_radius': .6, 'knn_min_neighbors': 3,
+    'occupancy_vote': False, 'occupancy_vote_percent': 50.,
 }
 
 
@@ -17,6 +18,12 @@ def module_config(values):
     for key, maximum in (('fps_points', 1_000_000), ('knn_k', 128), ('knn_min_neighbors', 128)):
         if type(config[key]) is not int or not 1 <= config[key] <= maximum:
             raise ValueError(f'{key} 必须是 1–{maximum} 的整数')
+    if type(config['occupancy_vote']) is not bool:
+        raise ValueError('占据投票必须是布尔值')
+    percent = config['occupancy_vote_percent']
+    if type(percent) not in (float, int) or not 0 <= percent <= 100:
+        raise ValueError('占据投票阈值必须在 0–100% 之间')
+    config['occupancy_vote_percent'] = float(percent)
     radius = config['knn_radius']
     if type(radius) not in (float, int) or not 0.000001 <= radius <= 100 or not isfinite(radius):
         raise ValueError('KNN 半径必须为 0.000001–100 米')
@@ -27,6 +34,8 @@ def module_config(values):
 
 
 def add_module_args(parser):
+    parser.add_argument('--occupancy-vote', action='store_true', help='Carve free voxels using per-frame LiDAR votes')
+    parser.add_argument('--occupancy-vote-percent', type=float, default=MODULE_DEFAULTS['occupancy_vote_percent'])
     parser.add_argument('--fps', action='store_true', help='Downsample each labeled frame before fusion')
     parser.add_argument('--fps-points', type=int, default=MODULE_DEFAULTS['fps_points'])
     parser.add_argument('--knn-k', type=int, default=MODULE_DEFAULTS['knn_k'])

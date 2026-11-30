@@ -175,6 +175,9 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
         <button id="orbit-reset" type="button" hidden>重置视角 / Reset</button>
         <button id="orbit-top" type="button" hidden>俯视 / Top</button>
 
+        <label id="current-occupancy-option" hidden><input id="current-occupancy" type="checkbox" disabled> 仅本帧占据 / Current frame only</label>
+        <label id="all-classes-option" hidden><input id="all-classes" type="checkbox" checked> 全选语义 / All classes</label>
+        <label id="lidar-layer-option" hidden><input id="show-lidar-points" type="checkbox" aria-describedby="lidar-layer-status"> 显示点云 / LiDAR points</label>
         <label id="object-box-option" hidden><input id="show-object-boxes" type="checkbox"> 检测框 / Boxes</label>
         <label id="object-track-option" hidden><input id="show-object-tracks" type="checkbox"> 追踪轨迹 / Tracks</label>
       </div>
@@ -205,6 +208,7 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
       </div>
       <p id="orbit-hint" class="inspection caption" hidden>拖动旋转 · 右键或 Shift 拖动平移 · 滚轮缩放 / Drag to orbit · Right or Shift drag to pan · Scroll to zoom</p>
       <p id="orbit-count" class="caption mono" role="status" hidden></p>
+      <p id="lidar-layer-status" class="caption" role="status" hidden></p>
       <div class="inspection" id="slice-inspection">
         <p id="inspect-hint" class="caption">Point to a voxel, or focus the slice and use arrow keys to inspect it.</p>
         <div id="voxel-details" hidden>
@@ -289,6 +293,7 @@ function openPreview(data) {
   const nextButton = $('next');
   const height = $('height');
   const voxelSampling = $('voxel-sampling');
+  const currentOccupancy = $('current-occupancy');
   const showUnknown = $('show-unknown');
   const unknownOpacity = $('unknown-opacity');
   const showObjectBoxes = $('show-object-boxes');
@@ -346,6 +351,11 @@ function openPreview(data) {
   const cache = new Map();
   const legend = [];
   const enabledClasses = new Set(classes.slice(0, free).keys());
+  const allClasses = $('all-classes');
+  const lidarToggle = $('show-lidar-points');
+  const lidarStatus = $('lidar-layer-status');
+  let lidarRequest = null;
+  let lidarLoaded = null;
   const orbitCanvas = $('orbit');
   let orbitView = null;
   let viewMode = 'slice';
@@ -387,6 +397,7 @@ function openPreview(data) {
       checkbox.addEventListener('change', () => {
         if (checkbox.checked) enabledClasses.add(id);
         else enabledClasses.delete(id);
+        updateAllClasses();
         renderFrame();
       });
       label.className = 'class-toggle';
@@ -415,7 +426,90 @@ function openPreview(data) {
 
   const colorClass = occ3dVoxelClass;
 
+  function updateAllClasses() {
+    allClasses.checked = enabledClasses.size === free;
+    allClasses.indeterminate = enabledClasses.size > 0 && enabledClasses.size < free;
+  }
+
+  function clearLidarRequest() {
+    if (!lidarRequest) return;
+    clearTimeout(lidarRequest.timer);
+    lidarRequest.script.remove();
+    lidarRequest = null;
+  }
+
+  window.__occ3dLidar = encoded => {
+    if (lidarRequest?.script === document.currentScript) lidarRequest.encoded = encoded;
+  };
+
+  function syncLidarLayer() {
+    const url = frames[frameIndex]?.lidar_src;
+    lidarToggle.disabled = !url;
+    lidarToggle.title = url ? '' : '此预览没有点云图层 / No LiDAR layer saved';
+    lidarStatus.hidden = true;
+    if (viewMode !== 'orbit' || !lidarToggle.checked || !url) {
+      clearLidarRequest();
+      orbitView?.setLidarPoints(lidarLoaded?.points ?? null, false);
+      return;
+    }
+    if (lidarLoaded?.url === url) {
+      orbitView.setLidarPoints(lidarLoaded.points, true);
+      return;
+    }
+    if (lidarRequest?.url === url) {
+      lidarStatus.hidden = false;
+      return;
+    }
+    clearLidarRequest();
+    orbitView.setLidarPoints(null, false);
+    lidarStatus.hidden = false;
+    lidarStatus.textContent = '正在加载当前帧点云… / Loading LiDAR points…';
+    const script = document.createElement('script');
+    const request = {url, script, timer: null, encoded: null};
+    lidarRequest = request;
+    const fail = () => {
+      if (lidarRequest !== request) return;
+      clearLidarRequest();
+      lidarStatus.hidden = false;
+      lidarStatus.textContent = '点云加载失败，取消勾选后重试。 / LiDAR load failed. Toggle to retry.';
+    };
+    script.onload = () => {
+      if (lidarRequest !== request) return;
+      try {
+        if (typeof request.encoded !== 'string') throw new Error('Missing LiDAR payload');
+        const decoded = atob(request.encoded);
+        if (decoded.length % 12 || decoded.length > 120000 * 12) throw new Error('Invalid LiDAR payload');
+        const bytes = Uint8Array.from(decoded, char => char.charCodeAt(0));
+        const data = new DataView(bytes.buffer);
+        const points = new Float32Array(bytes.length / 4);
+        for (let i = 0; i < points.length; i++) points[i] = data.getFloat32(i * 4, true);
+        lidarLoaded = {url, points};
+      } catch {
+        fail();
+        return;
+      }
+      clearLidarRequest();
+      syncLidarLayer();
+    };
+    script.onerror = fail;
+    script.src = url;
+    request.timer = setTimeout(fail, 15000);
+    document.head.append(script);
+  }
+
+  function currentOccupancyActive() {
+    return viewMode === 'orbit' && currentOccupancy.checked && Boolean(frameData?.current);
+  }
+
+  function syncOccupancyMode() {
+    currentOccupancy.disabled = !frameData?.current;
+    currentOccupancy.title = frameData && !frameData.current
+      ? '此预览没有本帧体素数据 / No current-frame voxels saved' : '';
+    stageSelect.disabled = !frameData?.before || currentOccupancyActive();
+  }
+
   function displayedVolume() {
+    if (currentOccupancyActive()) return frameData.current;
     return stageSelect.value === 'before' ? frameData.before : frameData;
   }
 
@@ -440,12 +534,16 @@ function openPreview(data) {
     for (const id of ['orbit-reset', 'orbit-top', 'orbit-hint']) $(id).hidden = !is3d;
     $('slice-control').hidden = is3d;
     $('sampling-control').hidden = !is3d;
+    $('current-occupancy-option').hidden = !is3d;
+    $('all-classes-option').hidden = !is3d;
+    $('lidar-layer-option').hidden = !is3d;
     $('object-box-option').hidden = !is3d;
     $('object-track-option').hidden = !is3d;
     $('slice-inspection').hidden = is3d;
     $('plot-heading').textContent = is3d ? '3D semantic occupancy / 三维语义占据' : 'Top-down semantic slice';
     $('orbit-count').hidden = !is3d || !frameData;
-    if (frameData) renderFrame();
+    renderFrame();
+    syncLidarLayer();
   }
 
   function renderObjectOverlays() {
@@ -453,7 +551,8 @@ function openPreview(data) {
     const frame = frames[frameIndex];
     const sceneTracks = data.tracks_by_scene?.[frame.scene];
     showObjectBoxes.disabled = !Array.isArray(frame.boxes);
-    showObjectTracks.disabled = !Array.isArray(sceneTracks) || !frame.scene_to_ego;
+    const hasTracks = Array.isArray(sceneTracks) && Boolean(frame.scene_to_ego);
+    showObjectTracks.disabled = !hasTracks || currentOccupancyActive();
     if (objectLines?.frame !== frame) {
       const boxes = [];
       for (const box of frame.boxes ?? []) {
@@ -461,7 +560,7 @@ function openPreview(data) {
         for (const [a, b] of boxEdges) boxes.push(...corners[a], ...corners[b]);
       }
       const tracks = [];
-      if (!showObjectTracks.disabled) {
+      if (hasTracks) {
         const toEgo = ([x, y, z]) => frame.scene_to_ego.map(
           ([a, b, c, d]) => a * x + b * y + c * z + d,
         );
@@ -478,7 +577,7 @@ function openPreview(data) {
       objectLines = {frame, boxes: new Float32Array(boxes), tracks: new Float32Array(tracks)};
     }
     orbitView.setObjectLines(showObjectBoxes.checked ? objectLines.boxes : noObjectLines,
-      showObjectTracks.checked ? objectLines.tracks : noObjectLines);
+      showObjectTracks.checked && !showObjectTracks.disabled ? objectLines.tracks : noObjectLines);
   }
 
   function renderVoxels() {
@@ -492,6 +591,7 @@ function openPreview(data) {
   }
 
   function renderFrame() {
+    syncOccupancyMode();
     unknownOpacity.disabled = !showUnknown.checked;
     $('legacy-unknown-note').hidden = !frameData || Boolean(displayedVolume().occupied_mask);
     if (!frameData) return;
@@ -504,6 +604,8 @@ function openPreview(data) {
       renderSlice();
       return;
     }
+    $('plot-heading').textContent = currentOccupancyActive()
+      ? 'Current-frame occupancy / 仅本帧占据' : '3D semantic occupancy / 三维语义占据';
     $('stats-heading').textContent = 'Volume statistics / 体素统计';
     renderVoxels();
     renderObjectOverlays();
@@ -629,7 +731,6 @@ function openPreview(data) {
 
   function showFrame(volume) {
     frameData = volume;
-    stageSelect.disabled = !volume.before;
     if (!volume.before) stageSelect.value = 'after';
     height.disabled = nz < 2;
     $('empty').hidden = true;
@@ -652,6 +753,30 @@ function openPreview(data) {
     return volume;
   }
 
+  function decodeCurrentVolume(encoded) {
+    const raw = atob(encoded);
+    if (raw.length % 5 || raw.length > voxelCount * 5) throw new Error('Wrong current-frame occupancy size.');
+    const bytes = Uint8Array.from(raw, char => char.charCodeAt(0));
+    const data = new DataView(bytes.buffer);
+    const semantics = new Uint8Array(voxelCount);
+    const mask_lidar = new Uint8Array(voxelCount);
+    const mask_camera = new Uint8Array(voxelCount);
+    let previous = -1;
+    for (let pos = 0; pos < bytes.length; pos += 5) {
+      const index = data.getUint32(pos, true);
+      const packed = bytes[pos + 4];
+      const cls = packed & 31;
+      if (index <= previous || index >= voxelCount || cls >= free || packed >= 64) {
+        throw new Error('Invalid current-frame voxel.');
+      }
+      previous = index;
+      semantics[index] = cls;
+      mask_lidar[index] = 1;
+      mask_camera[index] = packed >> 5;
+    }
+    return {semantics, mask_lidar, mask_camera, occupied_mask: mask_lidar, occupied_semantics: semantics};
+  }
+
   function cancelRequest() {
     const request = activeRequest;
     activeRequest = null;
@@ -671,6 +796,7 @@ function openPreview(data) {
   function loadFrame(index) {
     cancelRequest();
     frameData = null;
+    syncOccupancyMode();
     counts = null;
     $('legacy-unknown-note').hidden = true;
     inspected = null;
@@ -702,6 +828,7 @@ function openPreview(data) {
         if (!request.payload) throw new Error('The payload did not register this frame.');
         volume = decodeVolume(request.payload);
         if (request.payload.before != null) volume.before = decodeVolume(request.payload.before);
+        if (request.payload.current != null) volume.current = decodeCurrentVolume(request.payload.current);
       } catch (error) {
         fail(error.message);
         return;
@@ -845,6 +972,7 @@ function openPreview(data) {
     const frame = frames[frameIndex];
     $('frame-meta').textContent = `${position + 1}/${sceneFrames.length} · ${frame.token} · ${frame.timestamp_us} μs`;
     renderCameras(frame.cameras);
+    syncLidarLayer();
     loadFrame(frameIndex);
   }
 
@@ -881,6 +1009,17 @@ function openPreview(data) {
   });
   for (const control of [stageSelect, maskSelect, showUnknown]) control.addEventListener('change', renderFrame);
   for (const control of [showObjectBoxes, showObjectTracks]) control.addEventListener('change', renderObjectOverlays);
+  allClasses.addEventListener('change', () => {
+    enabledClasses.clear();
+    for (let id = 0; id < free; id++) {
+      $(`class-visible-${id}`).checked = allClasses.checked;
+      if (allClasses.checked) enabledClasses.add(id);
+    }
+    updateAllClasses();
+    renderFrame();
+  });
+  lidarToggle.addEventListener('change', syncLidarLayer);
+  currentOccupancy.addEventListener('change', renderFrame);
   $('slice-view').addEventListener('click', () => setView('slice'));
   $('orbit-view').addEventListener('click', () => setView('orbit'));
   $('orbit-reset').addEventListener('click', () => orbitView?.reset());

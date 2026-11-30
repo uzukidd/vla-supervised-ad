@@ -232,7 +232,19 @@ def _lidar_metadata(dataset, sample):
     return records
 
 
-def _write_frame(dataset, scene, record, scene_cloud, templates, names, lookup, sam3, out, viewer, grid, args):
+def _vla_vote_observations(scene, records):
+    import numpy as np
+    from tasks.nuscenes_sam3.python.occ3d_generator import _apply
+
+    for record in records:
+        points, origins = scene.load_lidar(record['sample'])
+        pose = record['sample'].ego_to_scene
+        unique, ids = np.unique(origins, axis=0, return_inverse=True)
+        yield [(_apply(origin, pose), _apply(points[ids == i, :3], pose))
+               for i, origin in enumerate(unique)]
+
+
+def _write_frame(dataset, scene, record, scene_cloud, templates, names, lookup, sam3, out, viewer, grid, args, voted=None):
     import numpy as np
 
     from tasks.nuscenes_sam3.python import occ3d_generator as occ
@@ -240,24 +252,28 @@ def _write_frame(dataset, scene, record, scene_cloud, templates, names, lookup, 
 
     started = perf_counter()
     token, sample = record['token'], record['sample']
-    _, origins = scene.load_lidar(sample)
+    raw_points, origins = scene.load_lidar(sample)
     if 'sample_indices' in record:
         origins = origins[record['sample_indices']]
     xyz_ego = occ._apply(record['xyz'], record['scene_to_ego'])
     cameras, views, camera_metadata = _preview_cameras(dataset, scene, record, names, lookup, sam3, out,
                                                       args.refine, xyz_ego)
     lower, upper, resolution = (grid[key] for key in ('lower', 'upper', 'resolution'))
-    semantics, occupied = occ._voxelize_frame(scene_cloud, record, templates, lower, upper, resolution)
+    voted_free = None if voted is None else voted.in_frame(grid, record['scene_to_ego'])
+    semantics, occupied, voted_free = occ._voxelize_frame(
+        scene_cloud, record, templates, lower, upper, resolution, voted_free=voted_free)
     origin = sample.lidars[0].lidar_to_ego[:3, 3]
     inputs = (semantics, occupied, xyz_ego, origin, cameras, lower, resolution)
     options = {'occlusion': not args.no_occlusion, 'include_occupied_mask': True,
-               'exclude_ego_roof': False, 'lidar_origins': origins}
+               'exclude_ego_roof': False, 'lidar_origins': origins, 'voted_free': voted_free}
     labels = visibility(*inputs, **options, refine=args.refine)
     folder = out / 'frames' / token
     folder.mkdir()
+    lidar_preview = occ._write_lidar_layer(folder, raw_points[:, :3])
     archive = folder / 'labels.npz'
     np.savez_compressed(archive, **{key: labels[key] for key in ('semantics', 'mask_lidar', 'mask_camera')})
-    picture = occ._packed(labels)
+    picture = {**occ._packed(labels), 'current': occ._current_frame_preview(
+        raw_points[:, :3], record['current_labels'], origin, cameras, grid)}
     if args.refine:
         picture['before'] = occ._packed(visibility(*inputs, **options))
     payload = folder / 'preview.js'
@@ -265,6 +281,7 @@ def _write_frame(dataset, scene, record, scene_cloud, templates, names, lookup, 
     payload.write_text(f'window.__occ3dFrame({index},' + json.dumps(picture, separators=(',', ':')) + ');\n', encoding='utf-8')
     viewer['frames'].append({'scene': scene.name, 'token': token, 'timestamp_us': record['timestamp_us'],
                              'data_src': payload.relative_to(out).as_posix(), 'cameras': views,
+                             'lidar_src': lidar_preview.relative_to(out).as_posix(),
                              **occ._viewer_frame_objects(record)})
     return {'scene': scene.name, 'token': token, 'timestamp_us': record['timestamp_us'],
             'timestamp_ns': sample.timestamp_ns, 'npz': archive.relative_to(out).as_posix(),
@@ -300,8 +317,21 @@ def _preview(args, dataset, selected, targets, classes, grid, work, out, detecto
         print(f'OCC3D_STAGE bevfusion {len(scene.samples)} frames in {scene.name}', flush=True)
         records, tracks = _scene_records(scene, detector, names, lookup, work / 'sam3', scene_root / scene.name)
         read_and_tracking_seconds = perf_counter() - began
-        scene_cloud, templates, timers = occ._fuse_scene_points(records, 'all_static', args.knn, modules)
         output_records = [record for record in records if record['token'] in targets]
+        for record in output_records:
+            record['current_labels'] = record['labels'].copy()
+        voted = None
+        vote_started = perf_counter()
+        if modules['occupancy_vote']:
+            from tasks.nuscenes_sam3.python.occ3d_voting import scene_free_votes
+
+            print(f'OCC3D_STAGE occupancy_vote {len(records)} frames in {scene.name}', flush=True)
+            voted = scene_free_votes(_vla_vote_observations(scene, records),
+                                     [r['scene_to_ego'] for r in output_records], len(records), grid,
+                                     modules['occupancy_vote_percent'])
+        vote_seconds = perf_counter() - vote_started if modules['occupancy_vote'] else 0.
+        scene_cloud, templates, timers = occ._fuse_scene_points(records, 'all_static', args.knn, modules)
+        timers['occupancy_vote_seconds'] = vote_seconds
         print(f'OCC3D_STAGE preview {len(output_records)} frames in {scene.name}', flush=True)
         manifest['scene_reports'][scene.name] = {
             'frames': len(output_records), 'fusion_frames': len(records), 'fused_points': len(scene_cloud[0]),
@@ -313,7 +343,7 @@ def _preview(args, dataset, selected, targets, classes, grid, work, out, detecto
         viewer['tracks_by_scene'][scene.name] = tracks
         for record in output_records:
             manifest['frames'].append(_write_frame(dataset, scene, record, scene_cloud, templates, names, lookup,
-                                                   work / 'sam3', out, viewer, grid, args))
+                                                   work / 'sam3', out, viewer, grid, args, voted=voted))
             print(f'OCC3D_FRAME {scene.name} {record["token"]}', flush=True)
         del records, output_records, scene_cloud, templates
     (out / 'index.html').write_text(render_viewer(viewer), encoding='utf-8')

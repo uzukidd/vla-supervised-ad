@@ -372,9 +372,9 @@ def _fuse_scene_points(records, static_scope, knn, modules=None):
     return scene_cloud, templates, timers
 
 
-def _voxelize_frame(scene_cloud, record, templates, lower, upper, resolution):
-    """Vote jointly over the background, current observations and restored objects."""
-    from tasks.nuscenes_sam3.python.occ3d_voxels import voxelize
+def _voxelize_frame(scene_cloud, record, templates, lower, upper, resolution, *, voted_free=None):
+    """Vote jointly over frame inputs, protecting dynamic geometry from temporal free votes."""
+    from tasks.nuscenes_sam3.python.occ3d_voxels import _voxel_cells, voxelize
 
     points, labels = [scene_cloud[0]], [scene_cloud[1]]
     restored = []
@@ -389,7 +389,17 @@ def _voxelize_frame(scene_cloud, record, templates, lower, upper, resolution):
     points.append(record['xyz'][keep])
     labels.append(record['labels'][keep])
     xyz_ego = _apply(np.concatenate(points), record['scene_to_ego'])
-    return voxelize([(xyz_ego, np.concatenate(labels))], lower, upper, resolution)
+    semantics, occupied = voxelize([(xyz_ego, np.concatenate(labels))], lower, upper, resolution)
+    if voted_free is not None:
+        voted_free = np.array(voted_free, dtype=bool, copy=True, order='C')
+        if voted_free.shape != occupied.shape:
+            raise ValueError('Voted free mask must match the output grid')
+        # Use point provenance, not the winning class: mixed or unlabelled
+        # dynamic voxels also need protection. Do not protect entire boxes.
+        dynamic_xyz = np.asarray(xyz_ego[len(scene_cloud[0]):], dtype=np.float64)
+        dynamic_cells, _ = _voxel_cells(dynamic_xyz, lower, upper, resolution, occupied.shape)
+        voted_free.ravel()[dynamic_cells] = False
+    return semantics, occupied, voted_free
 
 
 def _viewer_frame_objects(record):
@@ -512,6 +522,59 @@ def _cameras(dataset, record, source_root, lookup, out, *, names, refine, xyz_eg
     return inputs, views, annotations
 
 
+def _nu_vote_observations(records):
+    for record in records:
+        pose = np.linalg.inv(record['scene_to_ego'])
+        origin = _apply(record['lidar_to_ego'][:3, 3], pose)
+        yield [(origin, record['xyz'])]
+
+
+def _preview_lidar_xyz(dataset, scan, *, filter_roof=False):
+    path = _contained(dataset, scan['path'])
+    transform = np.asarray(scan['lidar_to_ego'])
+    if 'layout' in scan:
+        from types import SimpleNamespace
+        from tasks.nuscenes_sam3.python.occ3d_vla_data import _pointcloud
+
+        xyz = _pointcloud(SimpleNamespace(path=path, layout=scan['layout']))[:, :3]
+    else:
+        xyz = np.fromfile(path, dtype='<f4').reshape(-1, 5)[:, :3]
+    points = _apply(xyz, transform)
+    if filter_roof:
+        lower, upper = ego_roof_bounds(transform[:3, 3])
+        points = points[~((points >= lower) & (points < upper)).all(axis=1)]
+    return points
+
+
+def _write_lidar_layer(folder, xyz_ego):
+    """Persist a display-only sample of current-frame XYZ in ego coordinates."""
+    points = np.asarray(xyz_ego)
+    points = points[np.isfinite(points).all(axis=1)]
+    count = min(len(points), 120_000)
+    if count < len(points):
+        points = points[np.arange(count, dtype=np.int64) * len(points) // count]
+    encoded = base64.b64encode(np.asarray(points, dtype='<f4', order='C').tobytes()).decode('ascii')
+    path = folder / 'lidar_preview.js'
+    path.write_text(f'window.__occ3dLidar("{encoded}");\n', encoding='ascii')
+    return path
+
+
+def _current_frame_preview(xyz_ego, classes, origin, cameras, grid, *, exclude_ego_roof=False):
+    """Pack directly observed voxels without temporal filling or ray-carved free space."""
+    from tasks.nuscenes_sam3.python.occ3d_voxels import visibility, voxelize
+
+    lower, upper, resolution = (grid[key] for key in ('lower', 'upper', 'resolution'))
+    semantics, occupied = voxelize([(xyz_ego, classes)], lower, upper, resolution)
+    volume = visibility(semantics, occupied, xyz_ego, origin, cameras, lower, resolution,
+                        occlusion=False, exclude_ego_roof=exclude_ego_roof)
+    indices = np.flatnonzero(volume['mask_lidar'])
+    # A little-endian flat XYZ index, plus five class bits and one camera bit.
+    sparse = np.empty(len(indices), dtype=[('index', '<u4'), ('label', 'u1')])
+    sparse['index'] = indices
+    sparse['label'] = volume['semantics'].ravel()[indices] | (volume['mask_camera'].ravel()[indices].astype(np.uint8) << 5)
+    return base64.b64encode(sparse.tobytes()).decode('ascii')
+
+
 def _packed(labels):
     return {key: base64.b64encode(np.asarray(array, dtype=np.uint8).tobytes(order='C')).decode('ascii')
             for key, array in labels.items()}
@@ -537,7 +600,8 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
             split_source=None, class_map=None,
             grid_lower=LOWER, grid_upper=UPPER, voxel_size=RESOLUTION, target_tokens=None,
             fps=False, fps_points=MODULE_DEFAULTS['fps_points'], knn_k=MODULE_DEFAULTS['knn_k'],
-            knn_radius=MODULE_DEFAULTS['knn_radius'], knn_min_neighbors=MODULE_DEFAULTS['knn_min_neighbors']):
+            knn_radius=MODULE_DEFAULTS['knn_radius'], knn_min_neighbors=MODULE_DEFAULTS['knn_min_neighbors'],
+            occupancy_vote=False, occupancy_vote_percent=MODULE_DEFAULTS['occupancy_vote_percent']):
     """Fuse saved scene observations and optionally emit a subset of the keyframes."""
     from tasks.nuscenes_sam3.python.occ3d_voxels import visibility
 
@@ -545,7 +609,8 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
     if static_scope not in ('all_static', 'surfaces') or (refine and not occlusion):
         raise ValueError('Use a valid static scope and enable occlusion when refining')
     modules = module_config(dict(fps=fps, fps_points=fps_points, knn_k=knn_k,
-                                 knn_radius=knn_radius, knn_min_neighbors=knn_min_neighbors))
+                                 knn_radius=knn_radius, knn_min_neighbors=knn_min_neighbors,
+                                 occupancy_vote=occupancy_vote, occupancy_vote_percent=occupancy_vote_percent))
     grid = grid_config(grid_lower, grid_upper, voxel_size)
     lower, upper, resolution = (grid[key] for key in ('lower', 'upper', 'resolution'))
     source = Path(input_dir).resolve(strict=True)
@@ -610,10 +675,23 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
         records = [_load_frame(directory, row, dataset, scene, scene_to_global, names, lookup, plane_ids, filterer, tracker, index)
                    for index, row in enumerate(rows)]
         load_seconds = perf_counter() - begin
-        scene_cloud, templates, timers = _fuse_scene_points(records, static_scope, knn, modules)
         output_records = records if output_tokens is None else [
             record for record in records if record['token'] in output_tokens
         ]
+        # Keep the frame's observations before FPS and cross-frame KNN modify them.
+        current_points = {record['token']: (record['xyz'], record['labels'].copy()) for record in output_records}
+        voted = None
+        vote_started = perf_counter()
+        if modules['occupancy_vote']:
+            from tasks.nuscenes_sam3.python.occ3d_voting import scene_free_votes
+
+            print(f'OCC3D_STAGE occupancy_vote {len(records)} frames in {scene}', flush=True)
+            voted = scene_free_votes(_nu_vote_observations(records),
+                                     [r['scene_to_ego'] for r in output_records], len(records), grid,
+                                     modules['occupancy_vote_percent'])
+        vote_seconds = perf_counter() - vote_started if modules['occupancy_vote'] else 0.
+        scene_cloud, templates, timers = _fuse_scene_points(records, static_scope, knn, modules)
+        timers['occupancy_vote_seconds'] = vote_seconds
         report = {'frames': len(output_records), 'fusion_frames': len(records),
                   'fused_points': len(scene_cloud[0]), 'object_templates': len(templates),
                   'source_complete_scene': bool(metadata.get('complete_scene')), 'read_and_tracking_seconds': load_seconds,
@@ -631,25 +709,34 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
             frame_folder.mkdir()
             transform = record['scene_to_ego']
             raw = _apply(record['xyz'], transform)
+            lidar_preview = _write_lidar_layer(frame_folder, _preview_lidar_xyz(dataset.root, {
+                'path': record['lidar']['filename'], 'lidar_to_ego': record['lidar_to_ego'],
+            }, filter_roof=True))
             cameras, views, camera_metadata = _cameras(dataset, record, source_root, lookup, out,
                                                         names=names, refine=refine, xyz_ego=raw)
-            semantics, occupied = _voxelize_frame(scene_cloud, record, templates, lower, upper, resolution)
+            voted_free = None if voted is None else voted.in_frame(grid, transform)
+            semantics, occupied, voted_free = _voxelize_frame(
+                scene_cloud, record, templates, lower, upper, resolution, voted_free=voted_free)
             origin = record['lidar_to_ego'][:3, 3]
             options = (semantics, occupied, raw, origin, cameras, lower, resolution)
+            vote_options = {'voted_free': voted_free}
             labels = visibility(*options, occlusion=occlusion, refine=refine,
-                                include_occupied_mask=True, exclude_ego_roof=True)
+                                include_occupied_mask=True, exclude_ego_roof=True, **vote_options)
             archive = frame_folder / 'labels.npz'
             np.savez_compressed(archive, **{key: labels[key] for key in ('semantics', 'mask_lidar', 'mask_camera')})
-            picture = _packed(labels)
+            direct_points, direct_labels = current_points.pop(token)
+            picture = {**_packed(labels), 'current': _current_frame_preview(
+                _apply(direct_points, transform), direct_labels, origin, cameras, grid, exclude_ego_roof=True)}
             if refine:
                 picture['before'] = _packed(visibility(*options, occlusion=occlusion,
-                                                       include_occupied_mask=True, exclude_ego_roof=True))
+                                                       include_occupied_mask=True, exclude_ego_roof=True, **vote_options))
             payload = frame_folder / 'preview.js'
             index = len(viewer['frames'])
             payload.write_text(f'window.__occ3dFrame({index},' + json.dumps(picture, separators=(',', ':')) + ');\n', encoding='utf-8')
             timestamp = record['timestamp_us']
             viewer['frames'].append({'scene': scene, 'token': token, 'timestamp_us': timestamp,
                                      'data_src': payload.relative_to(out).as_posix(), 'cameras': views,
+                                     'lidar_src': lidar_preview.relative_to(out).as_posix(),
                                      **_viewer_frame_objects(record)})
             manifest['frames'].append({
                 'scene': scene, 'token': token, 'timestamp_us': timestamp,

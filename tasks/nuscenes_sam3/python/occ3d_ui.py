@@ -131,7 +131,7 @@ class Occ3DGenerator(Generator):
                 command.append('--no-occlusion')
             for key, value in modules.items():
                 flag = '--' + key.replace('_', '-')
-                if key != 'fps':
+                if type(value) is not bool:
                     command.extend((flag, str(value)))
                 elif value:
                     command.append(flag)

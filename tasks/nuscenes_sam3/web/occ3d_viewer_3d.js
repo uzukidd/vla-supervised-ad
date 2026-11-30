@@ -83,9 +83,11 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
       ${attribute} vec4 a_color;
       uniform mat4 u_matrix;
       uniform float u_opacity;
+      uniform float u_pointSize;
       ${webgl2 ? 'out' : 'varying'} mediump vec4 v_color;
       void main() {
         gl_Position = u_matrix * vec4(a_center + a_vertex.xyz, 1.0);
+        gl_PointSize = u_pointSize;
         v_color = vec4(a_color.rgb * a_vertex.w, a_color.a * u_opacity);
       }`);
     const fragment = shader(gl.FRAGMENT_SHADER, `${version}
@@ -123,8 +125,9 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     const cubeIndices = gl.createBuffer();
     const cubes = gl.createBuffer();
     const unknownCubes = gl.createBuffer();
+    const lidarBuffer = gl.createBuffer();
     const lineBuffers = objectLineStreams.map(() => gl.createBuffer());
-    if (!cubeVertices || !cubeIndices || !cubes || !unknownCubes || lineBuffers.some(buffer => !buffer)) {
+    if (!cubeVertices || !cubeIndices || !cubes || !unknownCubes || !lidarBuffer || lineBuffers.some(buffer => !buffer)) {
       throw new Error('Could not allocate WebGL buffers.');
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, cubeVertices);
@@ -137,12 +140,13 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     gl.enable(gl.CULL_FACE);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     return {
-      program, cubeVertices, cubeIndices, cubes, unknownCubes, lineBuffers, divisor, drawCubes,
+      program, cubeVertices, cubeIndices, cubes, unknownCubes, lidarBuffer, lineBuffers, divisor, drawCubes,
       vertex: gl.getAttribLocation(program, 'a_vertex'),
       center: gl.getAttribLocation(program, 'a_center'),
       color: gl.getAttribLocation(program, 'a_color'),
       matrix: gl.getUniformLocation(program, 'u_matrix'),
       opacity: gl.getUniformLocation(program, 'u_opacity'),
+      pointSize: gl.getUniformLocation(program, 'u_pointSize'),
     };
   }
 
@@ -356,6 +360,49 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     gl.enable(gl.DEPTH_TEST);
   }
 
+  let lidarSource = null;
+  let lidarPoints = null;
+  let lidarVisible = false;
+
+  function uploadLidar() {
+    if (!resources || gl.isContextLost() || !lidarPoints?.length) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER, resources.lidarBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, lidarPoints, gl.STATIC_DRAW);
+  }
+
+  function setLidarPoints(points, visible) {
+    lidarVisible = visible;
+    if (points !== lidarSource) {
+      lidarSource = points;
+      lidarPoints = points ? new Float32Array(points.length) : null;
+      if (lidarPoints) {
+        for (let i = 0; i < points.length; i++) {
+          const axis = i % 3;
+          lidarPoints[i] = (points[i] - lower[axis]) / resolution - half[axis];
+        }
+        uploadLidar();
+      }
+    }
+    draw();
+  }
+
+  function renderLidar(scale) {
+    const { vertex, center, color, divisor, lidarBuffer, pointSize } = resources;
+    // Draw over the voxel faces so points inside occupied cubes stay visible.
+    gl.disable(gl.DEPTH_TEST);
+    gl.disableVertexAttribArray(vertex);
+    gl.vertexAttrib4f(vertex, 0, 0, 0, 1);
+    gl.disableVertexAttribArray(color);
+    gl.vertexAttrib4f(color, .35, .95, 1, 1);
+    gl.bindBuffer(gl.ARRAY_BUFFER, lidarBuffer);
+    gl.enableVertexAttribArray(center);
+    gl.vertexAttribPointer(center, 3, gl.FLOAT, false, 0, 0);
+    divisor(center, 0);
+    gl.uniform1f(pointSize, Math.max(1, 1.6 * scale));
+    gl.drawArrays(gl.POINTS, 0, lidarPoints.length / 3);
+    gl.enable(gl.DEPTH_TEST);
+  }
+
   function render() {
     pendingDraw = false;
     const cssWidth = canvas.clientWidth;
@@ -369,7 +416,8 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     const hasObjectLines = objectLineStreams.some(({ vertices }) => vertices.length);
-    if (!packed?.shown && !hasObjectLines) return;
+    const hasLidar = lidarVisible && lidarPoints?.length;
+    if (!packed?.shown && !hasObjectLines && !hasLidar) return;
     gl.useProgram(resources.program);
     gl.uniformMatrix4fv(resources.matrix, false, project(width / height));
     gl.uniform1f(resources.opacity, 1);
@@ -379,21 +427,28 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
       gl.vertexAttribPointer(resources.vertex, 4, gl.FLOAT, false, 0, 0);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, resources.cubeIndices);
       if (packed.unknownCubes.count && unknownOpacity > 0) {
-        // Draw unknown context beneath the occupied geometry so it stays legible.
-        gl.depthMask(false);
-        gl.enable(gl.BLEND);
+        // At full opacity, unknown cubes participate in the same depth test
+        // and depth writes as the other opaque cubes.
+        const translucent = unknownOpacity < 1;
+        if (translucent) {
+          gl.depthMask(false);
+          gl.enable(gl.BLEND);
+        }
         bindStream(resources.unknownCubes, 1);
         gl.uniform1f(resources.opacity, unknownOpacity);
         resources.drawCubes(gl.TRIANGLES, 36, gl.UNSIGNED_BYTE, 0, packed.unknownCubes.count);
-        gl.uniform1f(resources.opacity, 1);
-        gl.disable(gl.BLEND);
-        gl.depthMask(true);
+        if (translucent) {
+          gl.uniform1f(resources.opacity, 1);
+          gl.disable(gl.BLEND);
+          gl.depthMask(true);
+        }
       }
       if (packed.cubes.count) {
         bindStream(resources.cubes, 1);
         resources.drawCubes(gl.TRIANGLES, 36, gl.UNSIGNED_BYTE, 0, packed.cubes.count);
       }
     }
+    if (hasLidar) renderLidar(scale);
     if (hasObjectLines) renderObjectLines();
   }
 
@@ -464,6 +519,7 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     try {
       resources = createResources();
       upload();
+      uploadLidar();
       uploadObjectLines();
       draw();
     } catch {
@@ -471,5 +527,5 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     }
   });
   draw();
-  return { update, setObjectLines, setUnknownOpacity, draw, reset, top };
+  return { update, setObjectLines, setUnknownOpacity, setLidarPoints, draw, reset, top };
 }
