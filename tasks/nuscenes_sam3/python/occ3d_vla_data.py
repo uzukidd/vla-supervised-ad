@@ -574,9 +574,11 @@ class VlaScene:
         map1, map2 = self._rectification_maps[camera.name]
         return cv2.cvtColor(cv2.remap(raw, map1, map2, cv2.INTER_LINEAR), cv2.COLOR_BGR2RGB)
 
-    def load_lidar(self, sample: VlaSample) -> tuple[np.ndarray, np.ndarray]:
-        """Return float32 XYZ+intensity and a corresponding true scan origin per point."""
+    def load_lidar(self, sample: VlaSample, *, with_slices=False):
+        """Return ego-frame XYZI and scan origins, optionally with named row slices."""
         points, origins = [], []
+        slices = {}
+        offset = 0
         for scan in sample.lidars:
             cloud = _pointcloud(scan)
             transform = scan.lidar_to_ego.astype(np.float32)
@@ -584,4 +586,7 @@ class VlaScene:
             cloud[:, :3] = cloud[:, :3] @ transform[:3, :3].T + origin
             points.append(cloud)
             origins.append(np.broadcast_to(origin, (len(cloud), 3)))
-        return np.concatenate(points), np.concatenate(origins)
+            slices[scan.name] = slice(offset, offset + len(cloud))
+            offset += len(cloud)
+        merged = np.concatenate(points), np.concatenate(origins)
+        return (*merged, slices) if with_slices else merged

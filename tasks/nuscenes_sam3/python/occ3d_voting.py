@@ -31,10 +31,11 @@ class SceneFreeVotes:
 
 
 def scene_free_votes(observations, transforms, frame_count, grid, percent):
-    """Accumulate at most one free vote per source frame, not one per ray.
+    """Vote using only frames that observe each cell, with at most one vote per frame.
 
     Each observation supplies scene-frame (sensor origin, endpoints) groups.
-    The frame's LiDAR hits block its own rays even if they have no semantic label.
+    LiDAR hits count as occupied and block the frame's rays even without a
+    semantic label. A cell neither hit nor traversed does not enter the vote.
     """
     if percent == 100:
         return None  # A strict greater-than vote can never succeed.
@@ -52,7 +53,9 @@ def scene_free_votes(observations, transforms, frame_count, grid, percent):
     size = prod(shape)
     if size > 32_000_000:
         raise ValueError('占据投票的场景网格超过 3200 万格。请缩小输出范围或增大体素边长。')
-    counts = np.zeros(size, np.min_scalar_type(frame_count))
+    counter_dtype = np.min_scalar_type(frame_count)
+    free_counts = np.zeros(size, counter_dtype)
+    observed_counts = np.zeros(size, counter_dtype)
     blocked = np.zeros(size, bool)
     traversed = np.zeros_like(blocked)
     processed = 0
@@ -70,8 +73,14 @@ def scene_free_votes(observations, transforms, frame_count, grid, percent):
             _trace(origin, raw, shape, blocked, traversed=traversed)
         # _trace stops before hits. The explicit test also covers sensor overlap.
         traversed &= ~blocked
-        counts[traversed] += 1
+        free_counts[traversed] += 1
+        observed_counts[traversed | blocked] += 1
         processed += 1
     if processed != frame_count:
         raise ValueError('Occupancy voting frame count differs from LiDAR observations')
-    return SceneFreeVotes(lower, (counts.astype(np.float64) * 100 > percent * frame_count).reshape(shape), resolution)
+    free = np.empty(size, dtype=bool)
+    for start in range(0, size, 262_144):
+        batch = slice(start, start + 262_144)
+        # Cross-multiply so cells with no observations stay false at any threshold.
+        free[batch] = 100. * free_counts[batch] > percent * observed_counts[batch]
+    return SceneFreeVotes(lower, free.reshape(shape), resolution)

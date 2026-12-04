@@ -17,6 +17,11 @@ CAMERA_CHANNELS = {
     'front': 'CAM_FRONT', 'left_front': 'CAM_FRONT_LEFT', 'right_front': 'CAM_FRONT_RIGHT',
     'rear': 'CAM_BACK', 'left_rear': 'CAM_BACK_LEFT', 'right_rear': 'CAM_BACK_RIGHT',
 }
+CAMERA_LIDAR = {
+    'front': 'front', 'rear': 'back',
+    'left_front': 'left', 'left_rear': 'left',
+    'right_front': 'right', 'right_rear': 'right',
+}
 
 
 def _parser():
@@ -81,17 +86,18 @@ def _segment_frame(scene, sample, segmenter, categories, names, directory, save_
     from tasks.nuscenes_sam3.python.scene_export import project_camera_points
     from tasks.nuscenes_sam3.python.six_class import RiderMask
 
-    points, _ = scene.load_lidar(sample)
+    points, _, lidar_slices = scene.load_lidar(sample, with_slices=True)
     xyz = points[:, :3]
     observations = []
     for camera in sample.cameras:
         image = Image.fromarray(scene.load_camera(camera))
         geometry = {'intrinsic': camera.intrinsic, 'camera_to_global': camera.camera_to_ego}
-        indices, pixels, _ = project_camera_points(xyz, geometry, image.size)
+        source = lidar_slices[CAMERA_LIDAR[camera.name]]
+        indices, pixels, _ = project_camera_points(xyz[source], geometry, image.size)
         rider = RiderMask((image.height, image.width), names)
         mask, _ = segmenter.predict(image, categories, instance_callback=rider)
         mask = rider.apply(mask)
-        observations.append({'point_indices': indices, 'prediction': mask[pixels[:, 1], pixels[:, 0]]})
+        observations.append({'point_indices': indices + source.start, 'prediction': mask[pixels[:, 1], pixels[:, 0]]})
         if save_masks:
             Image.fromarray(mask).save(directory / f'{CAMERA_CHANNELS[camera.name]}_class_ids.png')
     direct = fuse_point_labels(len(xyz), observations, len(names))['prediction']
@@ -174,7 +180,7 @@ def _scene_records(scene, detector, names, lookup, sam3, directory):
     return records, tracker.tracks()
 
 
-def _preview_cameras(dataset, scene, record, names, lookup, sam3, out, refine, xyz_ego):
+def _preview_cameras(dataset, scene, record, names, lookup, sam3, out, refine, xyz_ego, point_labels, lidar_slices):
     import numpy as np
     from PIL import Image
 
@@ -200,9 +206,12 @@ def _preview_cameras(dataset, scene, record, names, lookup, sam3, out, refine, x
         occ._camera_overlay(image, mask, lookup, names, record, geometry).save(out / overlay_path, quality=90)
         inputs.append({'intrinsic': camera.intrinsic, 'camera_to_ego': camera.camera_to_ego,
                        'width': width, 'height': height, **({'mask': lookup[mask]} if refine else {})})
+        lidar_name = CAMERA_LIDAR[camera.name]
+        source = lidar_slices[lidar_name]
         views.append({'channel': channel, 'src': path.as_posix(), 'overlay_src': overlay_path.as_posix(),
-                      'points_src': occ._write_camera_points(out, path, xyz_ego, camera.camera_to_ego,
-                                                             camera.intrinsic, (width, height), image.size)})
+                      'points_src': occ._write_camera_points(
+                          out, path, xyz_ego[source], point_labels[source], camera.camera_to_ego,
+                          camera.intrinsic, (width, height), image.size)})
         source = occ._contained(dataset, camera.path)
         metadata[camera_token] = {
             'channel': channel, 'sensor_name': camera.name,
@@ -252,12 +261,12 @@ def _write_frame(dataset, scene, record, scene_cloud, templates, names, lookup, 
 
     started = perf_counter()
     token, sample = record['token'], record['sample']
-    raw_points, origins = scene.load_lidar(sample)
+    raw_points, origins, lidar_slices = scene.load_lidar(sample, with_slices=True)
     if 'sample_indices' in record:
         origins = origins[record['sample_indices']]
     xyz_ego = occ._apply(record['xyz'], record['scene_to_ego'])
     cameras, views, camera_metadata = _preview_cameras(dataset, scene, record, names, lookup, sam3, out,
-                                                      args.refine, xyz_ego)
+                                                      args.refine, raw_points[:, :3], record['current_labels'], lidar_slices)
     lower, upper, resolution = (grid[key] for key in ('lower', 'upper', 'resolution'))
     voted_free = None if voted is None else voted.in_frame(grid, record['scene_to_ego'])
     semantics, occupied, voted_free = occ._voxelize_frame(
@@ -269,7 +278,7 @@ def _write_frame(dataset, scene, record, scene_cloud, templates, names, lookup, 
     labels = visibility(*inputs, **options, refine=args.refine)
     folder = out / 'frames' / token
     folder.mkdir()
-    lidar_preview = occ._write_lidar_layer(folder, raw_points[:, :3])
+    lidar_preview = occ._write_lidar_layer(folder, raw_points[:, :3], record['current_labels'])
     archive = folder / 'labels.npz'
     np.savez_compressed(archive, **{key: labels[key] for key in ('semantics', 'mask_lidar', 'mask_camera')})
     picture = {**occ._packed(labels), 'current': occ._current_frame_preview(
@@ -307,6 +316,7 @@ def _preview(args, dataset, selected, targets, classes, grid, work, out, detecto
                 'val_split': [], 'split_policy': 'VLA has no official split; all selected scenes are assigned to train.',
                 'options': {'static_scope': 'all_static', 'occlusion': not args.no_occlusion,
                             'knn': args.knn, 'refine': args.refine, 'class_map': {}, **modules},
+                'semantic_projection_camera_to_lidar': dict(CAMERA_LIDAR),
                 'ego_roof_filter': {'enabled': False}, 'label_type': 'pseudo_labels', 'scene_fusion': occ.SCENE_FUSION, 'scene_reports': {}}
     save_json(out / 'manifest.json', manifest)
     viewer = {'grid': grid, 'classes': list(occ.CLASSES), 'colors': list(occ.OCC3D_COLORS), 'frames': [], 'tracks_by_scene': {}}

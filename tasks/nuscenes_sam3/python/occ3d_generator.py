@@ -461,25 +461,29 @@ def _camera_overlay(thumb, mask, lookup, names, record, camera):
     return Image.fromarray(pixels)
 
 
-def _write_camera_points(out, path, xyz_ego, camera_to_ego, intrinsic, image_size, preview_size):
-    """Save a transparent projection layer at the same size as the preview image."""
+def _write_camera_points(out, path, xyz_ego, classes, camera_to_ego, intrinsic, image_size, preview_size):
+    """Project current-frame semantic LiDAR points into a transparent preview layer."""
     from tasks.nuscenes_sam3.python.scene_export import project_camera_points
 
+    classes = np.asarray(classes)
+    if classes.shape != (len(xyz_ego),) or not np.issubdtype(classes.dtype, np.integer):
+        raise ValueError('Projected LiDAR classes must align with XYZ points')
     scale = np.diag([preview_size[0] / image_size[0], preview_size[1] / image_size[1], 1.])
     camera = {'camera_to_global': camera_to_ego, 'intrinsic': scale @ intrinsic}
-    _, pixels, depth = project_camera_points(xyz_ego, camera, preview_size)
-    # The shared projection keeps the closest return at each preview pixel.
-    ramp = np.clip((depth - 1.) / 49., 0., 1.)
-    colors = np.column_stack((255 - 195 * ramp, 222 - 72 * ramp,
-                              65 + 190 * ramp, np.full(len(depth), 230))).astype(np.uint8)
+    indices, pixels, _ = project_camera_points(xyz_ego, camera, preview_size)
+    # Color the nearest return per pixel; unmapped returns use the others color.
+    labels = classes[indices]
+    ids = np.where((labels >= 0) & (labels < len(CLASSES) - 1), labels, 0)
+    palette = np.asarray([list(bytes.fromhex(color[1:])) for color in OCC3D_COLORS], dtype=np.uint8)
     layer = np.zeros((preview_size[1], preview_size[0], 4), dtype=np.uint8)
-    layer[pixels[:, 1], pixels[:, 0]] = colors
+    layer[pixels[:, 1], pixels[:, 0], :3] = palette[ids]
+    layer[pixels[:, 1], pixels[:, 0], 3] = 230
     points_path = path.with_name(f'{path.stem}_lidar.png')
     Image.fromarray(layer).save(out / points_path)
     return points_path.as_posix()
 
 
-def _cameras(dataset, record, source_root, lookup, out, *, names, refine, xyz_ego):
+def _cameras(dataset, record, source_root, lookup, out, *, names, refine, xyz_ego, point_labels):
     token = record['token']
     world_to_ego = np.linalg.inv(record['ego_to_global'])
     inputs, views, annotations = [], [], {}
@@ -499,7 +503,7 @@ def _cameras(dataset, record, source_root, lookup, out, *, names, refine, xyz_eg
                        'camera_to_ego': camera_to_ego})
         calibration = dataset.tables['calibrated_sensor'][raw['calibrated_sensor_token']]
         view = {'channel': channel, 'src': path.as_posix(),
-                'points_src': _write_camera_points(out, path, xyz_ego, camera_to_ego,
+                'points_src': _write_camera_points(out, path, xyz_ego, point_labels, camera_to_ego,
                                                   output['intrinsic'], (width, height), thumbnail.size)}
         saved = Path(record['source_dir']) / 'cameras' if record['source_dir'] else None
         if refine or (saved is not None and (source_root / saved / f'{channel}_class_ids.png').is_file()):
@@ -546,16 +550,20 @@ def _preview_lidar_xyz(dataset, scan, *, filter_roof=False):
     return points
 
 
-def _write_lidar_layer(folder, xyz_ego):
-    """Persist a display-only sample of current-frame XYZ in ego coordinates."""
+def _write_lidar_layer(folder, xyz_ego, classes):
+    """Persist aligned current-frame XYZ and Occ3D labels for display only."""
     points = np.asarray(xyz_ego)
-    points = points[np.isfinite(points).all(axis=1)]
-    count = min(len(points), 120_000)
-    if count < len(points):
-        points = points[np.arange(count, dtype=np.int64) * len(points) // count]
-    encoded = base64.b64encode(np.asarray(points, dtype='<f4', order='C').tobytes()).decode('ascii')
+    classes = np.asarray(classes, dtype=np.uint8)
+    if points.shape != (classes.size, 3) or classes.ndim != 1:
+        raise ValueError('LiDAR preview classes must align with XYZ points')
+    valid = np.flatnonzero(np.isfinite(points).all(axis=1))
+    count = min(len(valid), 120_000)
+    if count < len(valid):
+        valid = valid[np.arange(count, dtype=np.int64) * len(valid) // count]
+    xyz = base64.b64encode(np.asarray(points[valid], dtype='<f4', order='C').tobytes()).decode('ascii')
+    labels = base64.b64encode(classes[valid].tobytes()).decode('ascii')
     path = folder / 'lidar_preview.js'
-    path.write_text(f'window.__occ3dLidar("{encoded}");\n', encoding='ascii')
+    path.write_text(f'window.__occ3dLidar("{xyz}","{labels}");\n', encoding='ascii')
     return path
 
 
@@ -709,11 +717,12 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
             frame_folder.mkdir()
             transform = record['scene_to_ego']
             raw = _apply(record['xyz'], transform)
-            lidar_preview = _write_lidar_layer(frame_folder, _preview_lidar_xyz(dataset.root, {
-                'path': record['lidar']['filename'], 'lidar_to_ego': record['lidar_to_ego'],
-            }, filter_roof=True))
+            direct_points, direct_labels = current_points.pop(token)
+            direct_xyz = _apply(direct_points, transform)
+            lidar_preview = _write_lidar_layer(frame_folder, direct_xyz, direct_labels)
             cameras, views, camera_metadata = _cameras(dataset, record, source_root, lookup, out,
-                                                        names=names, refine=refine, xyz_ego=raw)
+                                                        names=names, refine=refine, xyz_ego=direct_xyz,
+                                                        point_labels=direct_labels)
             voted_free = None if voted is None else voted.in_frame(grid, transform)
             semantics, occupied, voted_free = _voxelize_frame(
                 scene_cloud, record, templates, lower, upper, resolution, voted_free=voted_free)
@@ -724,9 +733,8 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
                                 include_occupied_mask=True, exclude_ego_roof=True, **vote_options)
             archive = frame_folder / 'labels.npz'
             np.savez_compressed(archive, **{key: labels[key] for key in ('semantics', 'mask_lidar', 'mask_camera')})
-            direct_points, direct_labels = current_points.pop(token)
             picture = {**_packed(labels), 'current': _current_frame_preview(
-                _apply(direct_points, transform), direct_labels, origin, cameras, grid, exclude_ego_roof=True)}
+                direct_xyz, direct_labels, origin, cameras, grid, exclude_ego_roof=True)}
             if refine:
                 picture['before'] = _packed(visibility(*options, occlusion=occlusion,
                                                        include_occupied_mask=True, exclude_ego_roof=True, **vote_options))

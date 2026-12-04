@@ -1,10 +1,37 @@
-"""Regression tests for protecting current dynamic occupancy from scene votes."""
+"""Regression tests for per-cell temporal votes and dynamic occupancy protection."""
 import unittest
 
 import numpy as np
 
 from tasks.nuscenes_sam3.python.occ3d_generator import _voxelize_frame
+from tasks.nuscenes_sam3.python.occ3d_grid import grid_config
+from tasks.nuscenes_sam3.python.occ3d_voting import scene_free_votes
 from tasks.nuscenes_sam3.python.occ3d_voxels import FREE, visibility
+
+
+class ObservedFrameVoteTests(unittest.TestCase):
+    def test_only_hits_and_traversals_count_toward_threshold(self):
+        grid = grid_config((0, 0, 0), (5, 2, 1), 1.)
+        identity = np.eye(4)
+        origin = np.array([.5, .5, .5])
+        through = (origin, np.array([[4.5, .5, .5]]))
+        hit = (origin, np.array([[2.5, .5, .5]]))
+        observed = [[through, through], [through], [hit, through]]
+        frames = observed + [[] for _ in range(7)]
+
+        def vote(source, percent):
+            return scene_free_votes(source, [identity], len(source), grid, percent).free
+
+        # Cell 2 gets two free votes and one hit, even though other frames
+        # never observe it and one frame has overlapping sensor returns.
+        actual = vote(frames, 60.)
+        self.assertTrue(actual[2, 0, 0])
+        np.testing.assert_array_equal(actual, vote(observed, 60.))
+        self.assertFalse(vote(frames, 70.)[2, 0, 0])
+        # Cell 4 gets hits only and the other row is never observed.
+        self.assertFalse(vote(frames, 0.)[4, 0, 0])
+        self.assertFalse(vote(frames, 0.)[:, 1, 0].any())
+        self.assertFalse(vote([[through], [hit], []], 50.)[2, 0, 0])
 
 
 class DynamicFreeVoteTests(unittest.TestCase):

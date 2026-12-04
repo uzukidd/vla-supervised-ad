@@ -361,24 +361,33 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
   }
 
   let lidarSource = null;
+  let lidarClasses = null;
   let lidarPoints = null;
   let lidarVisible = false;
 
   function uploadLidar() {
-    if (!resources || gl.isContextLost() || !lidarPoints?.length) return;
+    if (!resources || gl.isContextLost() || !lidarPoints?.byteLength) return;
     gl.bindBuffer(gl.ARRAY_BUFFER, resources.lidarBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, lidarPoints, gl.STATIC_DRAW);
   }
 
-  function setLidarPoints(points, visible) {
+  function setLidarPoints(points, visible, classes = null) {
     lidarVisible = visible;
-    if (points !== lidarSource) {
+    if (points !== lidarSource || classes !== lidarClasses) {
       lidarSource = points;
-      lidarPoints = points ? new Float32Array(points.length) : null;
+      lidarClasses = classes;
+      lidarPoints = points ? new ArrayBuffer(points.length / 3 * stride) : null;
       if (lidarPoints) {
-        for (let i = 0; i < points.length; i++) {
-          const axis = i % 3;
-          lidarPoints[i] = (points[i] - lower[axis]) / resolution - half[axis];
+        const xyz = new Float32Array(lidarPoints);
+        const rgba = new Uint8Array(lidarPoints);
+        for (let i = 0, j = 0; i < points.length; i += 3, j++) {
+          for (let axis = 0; axis < 3; axis++) {
+            xyz[j * 4 + axis] = (points[i + axis] - lower[axis]) / resolution - half[axis];
+          }
+          const id = classes?.[j];
+          const rgb = classes ? colors[id < free ? id : 0] : [89, 242, 255];
+          rgba.set(rgb, j * stride + 12);
+          rgba[j * stride + 15] = 255;
         }
         uploadLidar();
       }
@@ -387,19 +396,14 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
   }
 
   function renderLidar(scale) {
-    const { vertex, center, color, divisor, lidarBuffer, pointSize } = resources;
+    const { vertex, lidarBuffer, pointSize } = resources;
     // Draw over the voxel faces so points inside occupied cubes stay visible.
     gl.disable(gl.DEPTH_TEST);
     gl.disableVertexAttribArray(vertex);
     gl.vertexAttrib4f(vertex, 0, 0, 0, 1);
-    gl.disableVertexAttribArray(color);
-    gl.vertexAttrib4f(color, .35, .95, 1, 1);
-    gl.bindBuffer(gl.ARRAY_BUFFER, lidarBuffer);
-    gl.enableVertexAttribArray(center);
-    gl.vertexAttribPointer(center, 3, gl.FLOAT, false, 0, 0);
-    divisor(center, 0);
+    bindStream(lidarBuffer, 0);
     gl.uniform1f(pointSize, Math.max(1, 1.6 * scale));
-    gl.drawArrays(gl.POINTS, 0, lidarPoints.length / 3);
+    gl.drawArrays(gl.POINTS, 0, lidarPoints.byteLength / stride);
     gl.enable(gl.DEPTH_TEST);
   }
 
@@ -416,7 +420,7 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     const hasObjectLines = objectLineStreams.some(({ vertices }) => vertices.length);
-    const hasLidar = lidarVisible && lidarPoints?.length;
+    const hasLidar = lidarVisible && lidarPoints?.byteLength;
     if (!packed?.shown && !hasObjectLines && !hasLidar) return;
     gl.useProgram(resources.program);
     gl.uniformMatrix4fv(resources.matrix, false, project(width / height));

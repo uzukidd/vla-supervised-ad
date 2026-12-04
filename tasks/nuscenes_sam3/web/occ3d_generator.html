@@ -248,7 +248,7 @@
               </div>
               <div class="fields">
                 <label class="field">FPS 采样点数<input class="control mono" id="fps_points" type="number" min="1" max="1000000" step="1" value="20000" required></label>
-                <label class="field">占据投票空闲帧阈值（%）<input class="control mono" id="occupancy_vote_percent" type="number" min="0" max="100" step="any" value="50" required><small>实际射线穿过的空闲帧数 / 全部融合帧数，严格超过此值标 free。</small></label>
+                <label class="field">占据投票空闲帧阈值（%）<input class="control mono" id="occupancy_vote_percent" type="number" min="0" max="100" step="any" value="50" required><small>空闲帧数 / 实际观测帧数（空闲 + 命中），严格超过此值标 free。未观测帧不计入。</small></label>
                  <label class="field">KNN 邻居数<input class="control mono" id="knn_k" type="number" min="1" max="128" step="1" value="5" required></label>
                 <label class="field">KNN 搜索半径（m）<input class="control mono" id="knn_radius" type="number" min="0.000001" max="100" step="any" value="0.6" required></label>
                 <label class="field">KNN 最少邻居数<input class="control mono" id="knn_min_neighbors" type="number" min="1" max="5" step="1" value="3" required><small>不能超过 KNN 邻居数。</small></label>

@@ -438,8 +438,11 @@ function openPreview(data) {
     lidarRequest = null;
   }
 
-  window.__occ3dLidar = encoded => {
-    if (lidarRequest?.script === document.currentScript) lidarRequest.encoded = encoded;
+  window.__occ3dLidar = (encoded, classes) => {
+    if (lidarRequest?.script === document.currentScript) {
+      lidarRequest.encoded = encoded;
+      lidarRequest.classes = classes;
+    }
   };
 
   function syncLidarLayer() {
@@ -449,11 +452,11 @@ function openPreview(data) {
     lidarStatus.hidden = true;
     if (viewMode !== 'orbit' || !lidarToggle.checked || !url) {
       clearLidarRequest();
-      orbitView?.setLidarPoints(lidarLoaded?.points ?? null, false);
+      orbitView?.setLidarPoints(lidarLoaded?.points ?? null, false, lidarLoaded?.classes);
       return;
     }
     if (lidarLoaded?.url === url) {
-      orbitView.setLidarPoints(lidarLoaded.points, true);
+      orbitView.setLidarPoints(lidarLoaded.points, true, lidarLoaded.classes);
       return;
     }
     if (lidarRequest?.url === url) {
@@ -483,7 +486,13 @@ function openPreview(data) {
         const data = new DataView(bytes.buffer);
         const points = new Float32Array(bytes.length / 4);
         for (let i = 0; i < points.length; i++) points[i] = data.getFloat32(i * 4, true);
-        lidarLoaded = {url, points};
+        let classes = null;
+        if (typeof request.classes === 'string') {
+          const ids = atob(request.classes);
+          if (ids.length !== points.length / 3) throw new Error('LiDAR labels do not align with points');
+          classes = Uint8Array.from(ids, char => char.charCodeAt(0));
+        }
+        lidarLoaded = {url, points, classes};
       } catch {
         fail();
         return;
