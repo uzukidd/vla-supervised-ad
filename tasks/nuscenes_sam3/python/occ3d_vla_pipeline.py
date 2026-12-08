@@ -317,7 +317,9 @@ def _preview(args, dataset, selected, targets, classes, grid, work, out, detecto
                 'options': {'static_scope': 'all_static', 'occlusion': not args.no_occlusion,
                             'knn': args.knn, 'refine': args.refine, 'class_map': {}, **modules},
                 'semantic_projection_camera_to_lidar': dict(CAMERA_LIDAR),
-                'ego_roof_filter': {'enabled': False}, 'label_type': 'pseudo_labels', 'scene_fusion': occ.SCENE_FUSION, 'scene_reports': {}}
+                'ego_roof_filter': {'enabled': False}, 'label_type': 'pseudo_labels', 'scene_reports': {},
+                'scene_fusion': (occ.SCENE_FUSION if modules['dynamic_densification']
+                                 else occ.SCENE_FUSION_CURRENT_DYNAMIC)}
     save_json(out / 'manifest.json', manifest)
     viewer = {'grid': grid, 'classes': list(occ.CLASSES), 'colors': list(occ.OCC3D_COLORS), 'frames': [], 'tracks_by_scene': {}}
     names, lookup = occ._taxonomy({'classes': classes}, {})

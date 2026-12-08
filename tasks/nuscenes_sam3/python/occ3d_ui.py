@@ -133,6 +133,8 @@ class Occ3DGenerator(Generator):
                 flag = '--' + key.replace('_', '-')
                 if type(value) is not bool:
                     command.extend((flag, str(value)))
+                elif key == 'dynamic_densification' and not value:
+                    command.append('--no-dynamic-densification')
                 elif value:
                     command.append(flag)
             if config['knn']:

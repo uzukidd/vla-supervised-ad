@@ -43,6 +43,7 @@ CLASS_ALIASES = {'road': 'driveable_surface', 'drivable_surface': 'driveable_sur
                  'crosswalk': 'driveable_surface', 'person': 'pedestrian', 'building': 'manmade'}
 UNMAPPED = 255
 SCENE_FUSION = 'scene_points_current_dynamic_tracked_templates_joint_voxel_vote'
+SCENE_FUSION_CURRENT_DYNAMIC = 'scene_points_current_dynamic_joint_voxel_vote'
 DYNAMIC_IDS = tuple(cid for cid, name in enumerate(CLASSES) if name in _DYNAMIC_NAMES)
 PREVIEW_FORMAT = 'occ3d-preview-v1'
 
@@ -366,7 +367,8 @@ def _fuse_scene_points(records, static_scope, knn, modules=None):
         scene_points.append(record['xyz'][~dynamic])
         scene_labels.append(labels[~dynamic])
     scene_cloud = (np.concatenate(scene_points), np.concatenate(scene_labels))
-    templates = _templates(records)
+    # KNN transfers labels onto measured points independently of geometry restoration.
+    templates = _templates(records) if modules['dynamic_densification'] else {}
     timers = {'fps_seconds': fps_seconds, 'input_points': input_points, 'sampled_points': sampled_points,
               'knn_seconds': knn_seconds, 'aggregation_seconds': perf_counter() - started}
     return scene_cloud, templates, timers
@@ -609,7 +611,8 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
             grid_lower=LOWER, grid_upper=UPPER, voxel_size=RESOLUTION, target_tokens=None,
             fps=False, fps_points=MODULE_DEFAULTS['fps_points'], knn_k=MODULE_DEFAULTS['knn_k'],
             knn_radius=MODULE_DEFAULTS['knn_radius'], knn_min_neighbors=MODULE_DEFAULTS['knn_min_neighbors'],
-            occupancy_vote=False, occupancy_vote_percent=MODULE_DEFAULTS['occupancy_vote_percent']):
+            occupancy_vote=False, occupancy_vote_percent=MODULE_DEFAULTS['occupancy_vote_percent'],
+            dynamic_densification=MODULE_DEFAULTS['dynamic_densification']):
     """Fuse saved scene observations and optionally emit a subset of the keyframes."""
     from tasks.nuscenes_sam3.python.occ3d_voxels import visibility
 
@@ -618,7 +621,8 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
         raise ValueError('Use a valid static scope and enable occlusion when refining')
     modules = module_config(dict(fps=fps, fps_points=fps_points, knn_k=knn_k,
                                  knn_radius=knn_radius, knn_min_neighbors=knn_min_neighbors,
-                                 occupancy_vote=occupancy_vote, occupancy_vote_percent=occupancy_vote_percent))
+                                 occupancy_vote=occupancy_vote, occupancy_vote_percent=occupancy_vote_percent,
+                                 dynamic_densification=dynamic_densification))
     grid = grid_config(grid_lower, grid_upper, voxel_size)
     lower, upper, resolution = (grid[key] for key in ('lower', 'upper', 'resolution'))
     source = Path(input_dir).resolve(strict=True)
@@ -658,7 +662,8 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
                             'refine': refine, 'class_map': overrides, **modules},
                 'ego_roof_filter': {'reference': 'LIDAR_TOP mount in ego coordinates',
                                     'voxel_exclusion': 'roof envelope and current sensor origin cells'},
-                'label_type': 'pseudo_labels', 'scene_fusion': SCENE_FUSION, 'scene_reports': {}}
+                'label_type': 'pseudo_labels', 'scene_reports': {},
+                'scene_fusion': SCENE_FUSION if modules['dynamic_densification'] else SCENE_FUSION_CURRENT_DYNAMIC}
     save_json(out / 'manifest.json', manifest)
     viewer = {'grid': grid, 'classes': list(CLASSES), 'colors': list(OCC3D_COLORS), 'frames': [], 'tracks_by_scene': {}}
     seen = set()

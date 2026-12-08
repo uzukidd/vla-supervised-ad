@@ -1,4 +1,5 @@
 """Occ3D module parameters and deterministic per-frame farthest point sampling."""
+from argparse import BooleanOptionalAction
 from math import isfinite
 
 import numpy as np
@@ -8,11 +9,14 @@ MODULE_DEFAULTS = {
     'fps': False, 'fps_points': 20_000,
     'knn_k': 5, 'knn_radius': .6, 'knn_min_neighbors': 3,
     'occupancy_vote': False, 'occupancy_vote_percent': 50.,
+    'dynamic_densification': True,
 }
 
 
 def module_config(values):
     config = {key: values.get(key, default) for key, default in MODULE_DEFAULTS.items()}
+    if type(config['dynamic_densification']) is not bool:
+        raise ValueError('动态物体稠密化必须是布尔值')
     if type(config['fps']) is not bool:
         raise ValueError('FPS 必须是勾选值 / FPS must be a boolean')
     for key, maximum in (('fps_points', 1_000_000), ('knn_k', 128), ('knn_min_neighbors', 128)):
@@ -34,6 +38,9 @@ def module_config(values):
 
 
 def add_module_args(parser):
+    parser.add_argument('--dynamic-densification', action=BooleanOptionalAction,
+                        default=MODULE_DEFAULTS['dynamic_densification'],
+                        help='Restore multi-frame dynamic object templates (default: enabled)')
     parser.add_argument('--occupancy-vote', action='store_true', help='Carve free voxels using per-frame LiDAR votes')
     parser.add_argument('--occupancy-vote-percent', type=float, default=MODULE_DEFAULTS['occupancy_vote_percent'])
     parser.add_argument('--fps', action='store_true', help='Downsample each labeled frame before fusion')
