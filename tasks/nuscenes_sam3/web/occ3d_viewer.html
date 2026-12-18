@@ -53,7 +53,8 @@ button:disabled, select:disabled, input:disabled { cursor: default; opacity: .55
 .view-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
 .view-toolbar button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
 .view-toolbar button { min-height: 32px; }
-.orbit-wrap { align-self: stretch; width: 100%; min-width: 0; }
+.orbit-wrap { position: relative; align-self: stretch; width: 100%; min-width: 0; }
+#motion-layer { position: absolute; inset: 0; width: 100%; height: 100%; outline: none; pointer-events: none; image-rendering: auto; }
 .plot-area.orbit-active { padding: 0; }
 #orbit { width: 100%; height: clamp(320px, 55vh, 650px); outline: none; cursor: grab; touch-action: none; }
 #orbit:active { cursor: grabbing; }
@@ -180,6 +181,8 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
         <label id="lidar-layer-option" hidden><input id="show-lidar-points" type="checkbox" aria-describedby="lidar-layer-status"> 显示点云 / LiDAR points</label>
         <label id="object-box-option" hidden><input id="show-object-boxes" type="checkbox"> 检测框 / Boxes</label>
         <label id="object-track-option" hidden><input id="show-object-tracks" type="checkbox"> 追踪轨迹 / Tracks</label>
+        <label id="motion-option" hidden><input id="show-motion" type="checkbox" checked> RTS 平滑框与轨迹</label>
+        <label id="velocity-option" hidden title="箭头显示对地运动方向，长度按 0.5 秒位移绘制，短箭头放大以便辨认。低于 0.2 m/s 不显示方向。"><input id="show-velocity" type="checkbox" checked> 运动方向与速度（m/s）</label>
       </div>
       <div class="slice-control" id="slice-control">
         <label class="field-label" for="height">Height <output id="height-value" class="mono" for="height">—</output></label>
@@ -200,6 +203,7 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
         </div>
         <div id="orbit-wrap" class="orbit-wrap" hidden>
           <canvas id="orbit" aria-label="Interactive 3D occupancy / 交互式三维占据"></canvas>
+          <canvas id="motion-layer" aria-hidden="true" hidden></canvas>
         </div>
         <div id="empty" class="empty">
           <span id="status" role="status">Opening preview…</span>
@@ -208,6 +212,7 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
       </div>
       <p id="orbit-hint" class="inspection caption" hidden>拖动旋转 · 右键或 Shift 拖动平移 · 滚轮缩放 / Drag to orbit · Right or Shift drag to pan · Scroll to zoom</p>
       <p id="orbit-count" class="caption mono" role="status" hidden></p>
+      <p id="motion-status" class="caption mono" hidden></p>
       <p id="lidar-layer-status" class="caption" role="status" hidden></p>
       <div class="inspection" id="slice-inspection">
         <p id="inspect-hint" class="caption">Point to a voxel, or focus the slice and use arrow keys to inspect it.</p>
@@ -250,6 +255,7 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
     <div class="panel-heading">
       <h2 id="camera-heading">Camera views</h2>
       <label class="caption"><input id="camera-overlay" type="checkbox" disabled> Show SAM3 overlays</label>
+      <label class="caption" hidden><input id="camera-tracks" type="checkbox"> 跟踪 ID（G 场景 / L 单相机）</label>
       <label class="caption"><input id="camera-points" type="checkbox" disabled> 投影点云 / Projected LiDAR</label>
       <span id="camera-count" class="caption mono"></span>
     </div>
@@ -260,6 +266,7 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
   <div class="panel-heading">
     <h2 id="camera-title">Camera view</h2>
     <label class="caption"><input id="camera-overlay-dialog" type="checkbox" disabled> Show SAM3 overlays</label>
+    <label class="caption" hidden><input id="camera-tracks-dialog" type="checkbox"> 跟踪 ID（G 场景 / L 单相机）</label>
     <label class="caption"><input id="camera-points-dialog" type="checkbox" disabled> 投影点云 / Projected LiDAR</label>
     <form method="dialog"><button type="submit" autofocus>Close</button></form>
   </div>
@@ -307,6 +314,9 @@ function openPreview(data) {
   const cameraDialog = $('camera-dialog');
   const cameraFull = $('camera-full');
   const cameraOverlayControls = [$('camera-overlay'), $('camera-overlay-dialog')];
+  const cameraTrackControls = [$('camera-tracks'), $('camera-tracks-dialog')];
+  let showCameraTracks = false;
+  let cameraTracksAvailable = false;
   const cameraPointControls = [$('camera-points'), $('camera-points-dialog')];
   const cameraFullPoints = $('camera-full-points');
   const cameraThumbnails = [];
@@ -525,7 +535,7 @@ function openPreview(data) {
   function setView(mode) {
     if (mode === 'orbit' && !orbitView) {
       try {
-        orbitView = createOcc3DView(orbitCanvas, [nx, ny, nz], lower, resolution, rgb);
+        orbitView = createOcc3DView(orbitCanvas, [nx, ny, nz], lower, resolution, rgb, $('motion-layer'));
         if (!orbitView) throw new Error('WebGL instancing unavailable');
         updateUnknownOpacity();
       } catch (error) {
@@ -548,6 +558,7 @@ function openPreview(data) {
     $('lidar-layer-option').hidden = !is3d;
     $('object-box-option').hidden = !is3d;
     $('object-track-option').hidden = !is3d;
+    $('motion-option').hidden = $('velocity-option').hidden = $('motion-status').hidden = true;
     $('slice-inspection').hidden = is3d;
     $('plot-heading').textContent = is3d ? '3D semantic occupancy / 三维语义占据' : 'Top-down semantic slice';
     $('orbit-count').hidden = !is3d || !frameData;
@@ -555,38 +566,74 @@ function openPreview(data) {
     syncLidarLayer();
   }
 
+  function motionLabel(state) {
+    const speed = state.speed_m_s == null ? '速度未知' : `${state.speed_m_s.toFixed(2)} m/s`;
+    return `G${state.track_id}${state.observed ? '' : '（插值）'} ${speed}`;
+  }
+
   function renderObjectOverlays() {
     if (viewMode !== 'orbit' || !orbitView || !frameData) return;
     const frame = frames[frameIndex];
     const sceneTracks = data.tracks_by_scene?.[frame.scene];
+    const available = Array.isArray(frame.motion_states) && Boolean(frame.scene_to_ego);
+    const smooth = available && $('show-motion').checked && !currentOccupancyActive();
+    const velocity = smooth && $('show-velocity').checked;
+    $('motion-option').hidden = $('velocity-option').hidden = !available;
+    $('show-motion').disabled = currentOccupancyActive();
+    $('show-velocity').disabled = !smooth;
+    $('motion-status').hidden = !smooth;
+    if (smooth) {
+      $('motion-status').textContent = frame.motion_states.map(s => {
+        const yaw = s.motion_yaw_rad == null ? '' : ` · 运动 ${(s.motion_yaw_rad * 180 / Math.PI).toFixed(0)}°`;
+        const heading = s.body_yaw_rad == null ? '' : ` · 朝向 ${(s.body_yaw_rad * 180 / Math.PI).toFixed(0)}°`;
+        return `${motionLabel(s)} · ${s.class_name}${yaw}${heading}`;
+      }).join('  |  ') || '本帧无可用轨迹';
+      if (frame.motion_states.length) $('motion-status').textContent += '（角度相对场景 +X 轴）';
+    }
     showObjectBoxes.disabled = !Array.isArray(frame.boxes);
     const hasTracks = Array.isArray(sceneTracks) && Boolean(frame.scene_to_ego);
     showObjectTracks.disabled = !hasTracks || currentOccupancyActive();
-    if (objectLines?.frame !== frame) {
-      const boxes = [];
-      for (const box of frame.boxes ?? []) {
-        const corners = box.corners_ego;
-        for (const [a, b] of boxEdges) boxes.push(...corners[a], ...corners[b]);
+    if (objectLines?.frame !== frame || objectLines.smooth !== smooth || objectLines.velocity !== velocity) {
+      const toEgo = ([x, y, z]) => frame.scene_to_ego.map(
+        ([a, b, c, d]) => a * x + b * y + c * z + d,
+      );
+      const boxes = [], tracks = [], markers = [];
+      for (const box of smooth ? frame.motion_states : (frame.boxes ?? [])) {
+        const corners = smooth ? box.corners_scene.map(toEgo) : box.corners_ego;
+        // Draw inferred boxes as dashed edges, distinct from sensor observations.
+        for (const [a, b] of boxEdges) {
+          const start = corners[a], end = corners[b];
+          if (!smooth || box.observed) boxes.push(...start, ...end);
+          else {
+            const at = t => start.map((v, i) => v + (end[i] - v) * t);
+            for (let i = 0; i < 8; i += 2) boxes.push(...at(i / 8), ...at((i + 1) / 8));
+          }
+        }
+        if (velocity) {
+          const [x, y, z] = box.center_scene;
+          const v = box.motion_yaw_rad == null ? null : box.velocity_xy_scene_m_s;
+          // Transform both endpoints with this frame's pose, not the next ego pose.
+          markers.push({center: toEgo(box.center_scene), text: motionLabel(box), observed: box.observed,
+            tip: v ? toEgo([x + v[0] * .5, y + v[1] * .5, z]) : null});
+        }
       }
-      const tracks = [];
       if (hasTracks) {
-        const toEgo = ([x, y, z]) => frame.scene_to_ego.map(
-          ([a, b, c, d]) => a * x + b * y + c * z + d,
-        );
         for (const track of sceneTracks) {
-          let previous = null;
-          for (const observation of track.observations) {
+          let previous = null, segment;
+          const path = smooth ? (track.rts_observations ?? track.observations) : track.observations;
+          for (const observation of path) {
             if (observation.lidar_timestamp_us > frame.timestamp_us) break;
             const point = toEgo(observation.center_scene);
-            if (previous) tracks.push(...previous, ...point);
+            if (previous && segment === observation.segment) tracks.push(...previous, ...point);
             previous = point;
+            segment = observation.segment;
           }
         }
       }
-      objectLines = {frame, boxes: new Float32Array(boxes), tracks: new Float32Array(tracks)};
+      objectLines = {frame, smooth, velocity, markers, boxes: new Float32Array(boxes), tracks: new Float32Array(tracks)};
     }
     orbitView.setObjectLines(showObjectBoxes.checked ? objectLines.boxes : noObjectLines,
-      showObjectTracks.checked && !showObjectTracks.disabled ? objectLines.tracks : noObjectLines);
+      showObjectTracks.checked && !showObjectTracks.disabled ? objectLines.tracks : noObjectLines, objectLines.markers);
   }
 
   function renderVoxels() {
@@ -729,6 +776,7 @@ function openPreview(data) {
 
   function showMessage(message, canRetry = false) {
     orbitView?.setObjectLines(noObjectLines, noObjectLines);
+    $('motion-status').hidden = true;
     map.hidden = true;
     $('orbit-wrap').hidden = true;
     $('orbit-count').hidden = true;
@@ -855,14 +903,14 @@ function openPreview(data) {
   }
 
   function updateCameraImage(img, camera) {
-    const src = (showCameraOverlays && camera.overlay_src) || camera.src;
+    const src = (showCameraTracks && camera.tracks_src) || (showCameraOverlays && camera.overlay_src) || camera.src;
     if (img.getAttribute('src') === src) return false;
     img.src = src;
     return true;
   }
 
   function fallBackToOriginal(img, camera) {
-    if (camera.overlay_src && camera.overlay_src !== camera.src && img.getAttribute('src') === camera.overlay_src) {
+    if (img.getAttribute('src') !== camera.src && [camera.overlay_src, camera.tracks_src].includes(img.getAttribute('src'))) {
       img.src = camera.src;
       return true;
     }
@@ -890,6 +938,10 @@ function openPreview(data) {
   bindCameraPoints(cameraFullPoints);
 
   function syncCameraOverlays() {
+    for (const control of cameraTrackControls) {
+      control.parentElement.hidden = !cameraTracksAvailable;
+      control.checked = cameraTracksAvailable && showCameraTracks;
+    }
     for (const control of cameraOverlayControls) {
       control.checked = cameraOverlayAvailable && showCameraOverlays;
       control.disabled = !cameraOverlayAvailable;
@@ -912,6 +964,7 @@ function openPreview(data) {
     const grid = $('camera-grid');
     grid.replaceChildren();
     cameraThumbnails.length = 0;
+    cameraTracksAvailable = entries.some(camera => camera.tracks_src);
     cameraOverlayAvailable = entries.some(camera => camera.overlay_src);
     cameraPointsAvailable = entries.some(camera => camera.points_src);
     $('cameras').hidden = entries.length === 0;
@@ -1017,7 +1070,9 @@ function openPreview(data) {
     });
   });
   for (const control of [stageSelect, maskSelect, showUnknown]) control.addEventListener('change', renderFrame);
-  for (const control of [showObjectBoxes, showObjectTracks]) control.addEventListener('change', renderObjectOverlays);
+  for (const control of [showObjectBoxes, showObjectTracks, $('show-motion'), $('show-velocity')]) {
+    control.addEventListener('change', renderObjectOverlays);
+  }
   allClasses.addEventListener('change', () => {
     enabledClasses.clear();
     for (let id = 0; id < free; id++) {
@@ -1055,9 +1110,17 @@ function openPreview(data) {
     inspected.col = Math.max(0, Math.min(ny - 1, inspected.col + direction[1]));
     updateInspection();
   });
+  for (const control of cameraTrackControls) {
+    control.addEventListener('change', () => {
+      showCameraTracks = control.checked;
+      if (showCameraTracks) showCameraOverlays = false;
+      syncCameraOverlays();
+    });
+  }
   for (const control of cameraOverlayControls) {
     control.addEventListener('change', () => {
       showCameraOverlays = control.checked;
+      if (showCameraOverlays) showCameraTracks = false;
       syncCameraOverlays();
     });
   }

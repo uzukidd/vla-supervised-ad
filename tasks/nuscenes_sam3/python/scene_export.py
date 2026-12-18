@@ -133,8 +133,10 @@ def elevation_surface_points(indices, labels, heights_scene, resolution, origin,
                         'point_counts_are_lidar_returns':False,'height_source':'estimated_elevation_scene_z'}}
 
 
-def project_camera_points(xyz_global: np.ndarray, camera: dict, image_size: tuple[int, int]):
-    """Project global LiDAR points to unique camera pixels, retaining nearest indices."""
+def project_camera_points(xyz_global: np.ndarray, camera: dict, image_size: tuple[int, int], *, min_depth=1.):
+    """Project nearest returns per pixel with camera-axis depth strictly above min_depth (m)."""
+    if type(min_depth) not in (float, int) or not 0 <= min_depth < float('inf'):
+        raise ValueError('min_depth must be finite and nonnegative')
     xyz=np.asarray(xyz_global)
     if xyz.ndim!=2 or xyz.shape[1]!=3 or xyz.dtype.kind not in 'fiu' or not np.isfinite(xyz).all():
         raise ValueError('xyz_global must be a finite Nx3 array')
@@ -172,7 +174,7 @@ def project_camera_points(xyz_global: np.ndarray, camera: dict, image_size: tupl
     depth=camera_xyz[:,2]
     projected=camera_xyz@intrinsic.T
     denominator=projected[:,2]
-    valid=np.isfinite(camera_xyz).all(axis=1)&np.isfinite(projected).all(axis=1)&(depth>1.)&(np.abs(denominator)>1e-12)
+    valid=np.isfinite(camera_xyz).all(axis=1)&np.isfinite(projected).all(axis=1)&(depth>min_depth)&(np.abs(denominator)>1e-12)
     uv=np.full((len(xyz),2),np.nan,dtype=np.float64)
     uv[valid]=projected[valid,:2]/denominator[valid,None]
     valid &= (uv[:,0]>1.)&(uv[:,0]<width-1)&(uv[:,1]>1.)&(uv[:,1]<height-1)

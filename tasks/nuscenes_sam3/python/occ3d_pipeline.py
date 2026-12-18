@@ -9,6 +9,7 @@ from pathlib import Path
 from shared.python.runtime import save_json
 from tasks.nuscenes_sam3.python.occ3d_grid import add_grid_args, grid_config
 from tasks.nuscenes_sam3.python.occ3d_modules import add_module_args, module_config
+from tasks.nuscenes_sam3.python.occ3d_sam3_video import add_tracking_args, tracking_classes
 
 
 def _parser():
@@ -20,7 +21,7 @@ def _parser():
     parser.add_argument('--start-index', type=int, default=0, help='Offset of the first output keyframe')
     parser.add_argument('--classes-file', type=Path, required=True)
     parser.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
-    parser.add_argument('--box-model-root', type=Path, required=True)
+    parser.add_argument('--box-model-root', type=Path)
     parser.add_argument('--box-checkpoint', type=Path, default=Path('data/checkpoints/bevfusion-det.pth'))
     parser.add_argument('--box-config', type=Path, default=Path('config/convfuser.yaml'))
     parser.add_argument('--box-backend', choices=('auto', 'cuda', 'reference', 'compatible'), default='auto')
@@ -32,6 +33,7 @@ def _parser():
     parser.add_argument('--work-dir', type=Path, required=True)
     add_grid_args(parser)
     add_module_args(parser)
+    add_tracking_args(parser)
     return parser
 
 
@@ -55,7 +57,8 @@ def _build_scene_sources(work, sam3_dir, dataset_dir, version, scenes, detector)
         scene = _component(row['scene']['name'])
         groups.setdefault(scene, []).append(row)
 
-    print(f'OCC3D_STAGE bevfusion {len(sources)} frames across {len(groups)} scenes', flush=True)
+    stage = 'bevfusion' if detector is not None else 'prepare_points'
+    print(f'OCC3D_STAGE {stage} {len(sources)} frames across {len(groups)} scenes', flush=True)
     scene_root = work / 'scenes'
     scene_root.mkdir(exist_ok=True)
     for scene, rows in groups.items():
@@ -85,19 +88,22 @@ def _build_scene_sources(work, sam3_dir, dataset_dir, version, scenes, detector)
             if not np.array_equal(xyz, raw_points[:, :3]):
                 raise ValueError(f'SAM3 points do not match the raw LiDAR scan for {token}')
 
-            boxes = detector.detect(
-                points=raw_points, cameras=dataset.cameras(token), lidar_to_global=lidar_to_global,
-                lidar_to_scene=global_to_scene @ lidar_to_global, names=names,
-            )
-            box_file = f'{token}_boxes.json'
-            save_json(directory / box_file, boxes)
+            box_file = None
+            if detector is not None:
+                boxes = detector.detect(
+                    points=raw_points, cameras=dataset.cameras(token), lidar_to_global=lidar_to_global,
+                    lidar_to_scene=global_to_scene @ lidar_to_global, names=names,
+                )
+                box_file = f'{token}_boxes.json'
+                save_json(directory / box_file, boxes)
+                print(f'OCC3D_BEVFUSION {scene} {token} {len(boxes["boxes"])} boxes', flush=True)
             np.savez_compressed(directory / f'{token}.npz', xyz_lidar=xyz, labels=labels,
                                 filtered_labels=filtered_labels, lidar_to_global=lidar_to_global)
             frames.append({
                 'sample_token': token, 'lidar_token': scan['token'], 'lidar_timestamp': scan['timestamp'],
-                'bounding_box_file': box_file, 'source_dir': frame.relative_to(work).as_posix(),
+                'source_dir': frame.relative_to(work).as_posix(),
+                **({'bounding_box_file': box_file} if box_file else {}),
             })
-            print(f'OCC3D_BEVFUSION {scene} {token} {len(boxes["boxes"])} boxes', flush=True)
 
         save_json(directory / 'manifest.json', {
             'scene': scene, 'version': version, 'classes': classes, 'frames': frames,
@@ -114,7 +120,15 @@ def main(argv=None):
         parser.error('--samples must be positive and --start-index must be nonnegative')
     if len(set(args.scenes)) != len(args.scenes):
         parser.error('--scenes must contain unique names')
-    if not 0 <= args.box_score_threshold <= 1:
+    if args.sam3_reuse_prompts and not args.sam3_tracking:
+        parser.error('--sam3-reuse-prompts requires --sam3-tracking')
+    if args.sam3_tracking and args.device != 'cuda':
+        parser.error('SAM 3 跨帧跟踪需要 CUDA')
+    if args.motion_smoothing and args.disable_bevfusion and not args.sam3_tracking:
+        parser.error('KF/EKF + RTS 需要开启 BEVFusion 或 SAM 3 跟踪')
+    if not args.disable_bevfusion and args.box_model_root is None:
+        parser.error('--box-model-root is required unless --disable-bevfusion is set')
+    if not args.disable_bevfusion and not 0 <= args.box_score_threshold <= 1:
         parser.error('--box-score-threshold must be in [0,1]')
     if args.refine and args.no_occlusion:
         parser.error('--refine requires occlusion')
@@ -136,10 +150,21 @@ def main(argv=None):
 
     from tasks.flat_ground.python.project_semantics import CameraFrames
     from tasks.nuscenes_sam3.python import occ3d_generator, six_class
-    from tasks.nuscenes_sam3.python.bevfusion_detection import BEVFusionFrameDetector
+    from tasks.nuscenes_sam3.python.occ3d_modules import build_detector
 
     dataset = args.dataset_dir.resolve(strict=True)
     classes_file = args.classes_file.resolve(strict=True)
+    if args.sam3_tracking:
+        from tasks.nuscenes_sam3.python.semantic_schema import categories_from_txt, taxonomy_from_categories
+        try:
+            categories = categories_from_txt(classes_file)
+            names = taxonomy_from_categories(categories)
+            if args.sam3_reuse_prompts:
+                modules['video_categories'] = categories
+            modules['video_classes'] = tracking_classes(args.sam3_track_classes, names)
+            modules['video_dir'] = work / 'sam3_video'
+        except ValueError as error:
+            parser.error(str(error))
     available = CameraFrames(dataset, version=args.version).frames('all', args.scenes)
     targets = available[args.start_index:args.start_index + args.samples]
     if not targets:
@@ -147,10 +172,7 @@ def main(argv=None):
     target_tokens = [row['sample_token'] for row in targets]
     source_scenes = sorted({row['scene_name'] for row in targets})
     source_count = sum(row['scene_name'] in source_scenes for row in available)
-    detector = BEVFusionFrameDetector(
-        model_root=args.box_model_root, checkpoint=args.box_checkpoint, config=args.box_config,
-        device=args.device, score_threshold=args.box_score_threshold, backend=args.box_backend,
-    )
+    detector = build_detector(args)
     print(f'OCC3D_STAGE sam3 {source_count} fusion keyframes, {len(target_tokens)} output keyframes', flush=True)
     code = six_class.main([
         '--dataset-dir', str(dataset), '--version', args.version, '--split', 'all',

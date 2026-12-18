@@ -18,7 +18,71 @@ function occ3dOccupiedSemantic(volume, index) {
   return id < 17 ? id : null;
 }
 
-function createOcc3DView(canvas, shape, lower, resolution, colors) {
+function drawMotionMarkers(ctx, markers, width, height) {
+  const labels = [];
+  ctx.font = '600 12px Consolas, monospace';
+  ctx.textBaseline = 'middle';
+  ctx.lineJoin = ctx.lineCap = 'round';
+  for (const {x, y, tip, text, observed} of markers) {
+    const color = observed ? '#71ffdc' : '#ffc66e';
+    const w = Math.ceil(ctx.measureText(text).width) + 14;
+    const left = Math.max(2, Math.min(width - w - 2, x - w / 2));
+    // Prefer the side opposite the arrow. Stagger labels for nearby tracks.
+    const side = tip && tip.y < y ? 1 : -1;
+    let cy;
+    for (let i = 0; i < height / 12; i++) {
+      const candidate = y + side * (i % 2 ? -1 : 1) * (32 + 24 * Math.floor(i / 2));
+      if (candidate < 12 || candidate > height - 12) continue;
+      if (labels.some(l => left < l.left + l.w + 4 && left + w + 4 > l.left && Math.abs(l.cy - candidate) < 24)) continue;
+      cy = candidate;
+      break;
+    }
+    if (cy == null) continue;
+    labels.push({left, cy, w, color, text});
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(left + w / 2, cy);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+  for (const {x, y, tip, observed} of markers) {
+    const color = observed ? '#71ffdc' : '#ffc66e';
+    ctx.beginPath();
+    ctx.arc(x, y, 3, 0, 2 * Math.PI);
+    ctx.fillStyle = color;
+    ctx.fill();
+    if (!tip) continue;
+    const dx = tip.x - x, dy = tip.y - y, length = Math.hypot(dx, dy);
+    if (length < 1e-4) continue; // Pointing directly along the line of sight.
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(Math.atan2(dy, dx));
+    const end = Math.max(20, length);
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(end, 0);
+    ctx.moveTo(end - 7, -4);
+    ctx.lineTo(end, 0);
+    ctx.lineTo(end - 7, 4);
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = '#09131e';
+    ctx.stroke();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = color;
+    ctx.stroke();
+    ctx.restore();
+  }
+  for (const {left, cy, w, color, text} of labels) {
+    ctx.fillStyle = 'rgba(7, 19, 31, .93)';
+    ctx.fillRect(left, cy - 10, w, 20);
+    ctx.fillStyle = color;
+    ctx.fillRect(left, cy - 10, 3, 20);
+    ctx.fillText(text, left + 8, cy + 1);
+  }
+}
+
+function createOcc3DView(canvas, shape, lower, resolution, colors, motionLayer) {
   const [nx, ny, nz] = shape;
   const voxelCount = nx * ny * nz;
   const free = 17;
@@ -250,8 +314,11 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     });
   }
 
+  let motionMarkers = [];
   // Each six-float record is one segment in current ego coordinates, in meters.
-  function setObjectLines(boxLines, trackLines) {
+  function setObjectLines(boxLines, trackLines, markers = []) {
+    motionMarkers = markers;
+    if (motionLayer) motionLayer.hidden = !markers.length;
     [boxLines, trackLines].forEach((lines, index) => {
       const vertices = new Float32Array(lines.length - lines.length % 6);
       for (let i = 0; i < vertices.length; i += 3) {
@@ -329,6 +396,31 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     matrix[14] = -eyeDepth * depth + (2 * far * near) / (near - far);
     matrix[15] = eyeDepth;
     return matrix;
+  }
+
+  function renderMotion(width, height) {
+    if (!motionLayer || !motionMarkers.length) return;
+    if (motionLayer.width !== canvas.width) motionLayer.width = canvas.width;
+    if (motionLayer.height !== canvas.height) motionLayer.height = canvas.height;
+    const ctx = motionLayer.getContext('2d');
+    ctx.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    // Same grid origin, view and perspective divide as the WebGL box vertices.
+    function screen(point) {
+      const [x, y, z] = point.map((v, i) => (v - lower[i]) / resolution - half[i]);
+      const clip = i => matrix[i] * x + matrix[i + 4] * y + matrix[i + 8] * z + matrix[i + 12];
+      const w = clip(3);
+      if (w <= 0 || Math.abs(clip(2)) > w) return null;
+      return {x: (1 + clip(0) / w) * width / 2, y: (1 - clip(1) / w) * height / 2};
+    }
+    const visible = [];
+    for (const {center, tip, text, observed} of motionMarkers) {
+      const p = screen(center);
+      if (p && p.x >= 0 && p.x <= width && p.y >= 0 && p.y <= height) {
+        visible.push({...p, tip: tip && screen(tip), text, observed});
+      }
+    }
+    drawMotionMarkers(ctx, visible, width, height);
   }
 
   function bindStream(buffer, step) {
@@ -421,9 +513,11 @@ function createOcc3DView(canvas, shape, lower, resolution, colors) {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     const hasObjectLines = objectLineStreams.some(({ vertices }) => vertices.length);
     const hasLidar = lidarVisible && lidarPoints?.byteLength;
+    project(width / height);
+    renderMotion(cssWidth, cssHeight);
     if (!packed?.shown && !hasObjectLines && !hasLidar) return;
     gl.useProgram(resources.program);
-    gl.uniformMatrix4fv(resources.matrix, false, project(width / height));
+    gl.uniformMatrix4fv(resources.matrix, false, matrix);
     gl.uniform1f(resources.opacity, 1);
     if (packed && (packed.cubes.count || packed.unknownCubes.count)) {
       gl.bindBuffer(gl.ARRAY_BUFFER, resources.cubeVertices);

@@ -1,10 +1,12 @@
 """Regression tests for per-cell temporal votes and dynamic occupancy protection."""
 import unittest
+from argparse import ArgumentParser
 
 import numpy as np
 
 from tasks.nuscenes_sam3.python.occ3d_generator import _voxelize_frame
 from tasks.nuscenes_sam3.python.occ3d_grid import grid_config
+from tasks.nuscenes_sam3.python.occ3d_modules import add_module_args, module_config
 from tasks.nuscenes_sam3.python.occ3d_voting import scene_free_votes
 from tasks.nuscenes_sam3.python.occ3d_voxels import FREE, visibility
 
@@ -32,6 +34,39 @@ class ObservedFrameVoteTests(unittest.TestCase):
         self.assertFalse(vote(frames, 0.)[4, 0, 0])
         self.assertFalse(vote(frames, 0.)[:, 1, 0].any())
         self.assertFalse(vote([[through], [hit], []], 50.)[2, 0, 0])
+
+
+class CurrentReturnVetoTests(unittest.TestCase):
+    def test_legacy_vote_opt_in_and_default(self):
+        parser = ArgumentParser()
+        add_module_args(parser)
+        self.assertFalse(module_config({})['legacy_occupancy_vote'])
+        self.assertFalse(module_config(vars(parser.parse_args([])))['legacy_occupancy_vote'])
+        self.assertTrue(module_config(vars(parser.parse_args(['--legacy-occupancy-vote'])))['legacy_occupancy_vote'])
+        with self.assertRaises(ValueError):
+            module_config({'legacy_occupancy_vote': 'false'})
+
+    def test_pre_sampling_returns_veto_temporal_free_without_adding_occupancy(self):
+        semantics = np.array([0, 11, 0, 11, 0], dtype=np.uint8).reshape(5, 1, 1)
+        occupied = semantics != 0
+        temporal_free = np.ones_like(occupied)
+        sampled = np.array([[1.5, .5, .5]])
+        # A return dropped by FPS vetoes the temporal vote without adding geometry.
+        full = np.array([[1.5, .5, .5], [2.5, .5, .5], [5., .5, .5], [np.nan, .5, .5]])
+        for occlusion in (False, True):
+            with self.subTest(occlusion=occlusion):
+                result = visibility(semantics, occupied, sampled, [.5, .5, .5], [],
+                                    (0, 0, 0), 1., occlusion=occlusion,
+                                    voted_free=temporal_free, full_frame_returns=full,
+                                    include_occupied_mask=True)
+                self.assertEqual(result['semantics'].ravel().tolist(), [FREE, 11, 0, FREE, FREE])
+                self.assertEqual(result['occupied_mask'].ravel().tolist(), [False, True, False, False, False])
+                self.assertFalse(result['mask_lidar'][2, 0, 0])
+                self.assertTrue(temporal_free.all())
+                legacy = visibility(semantics, occupied, sampled, [.5, .5, .5], [], (0, 0, 0), 1.,
+                                    occlusion=occlusion, voted_free=temporal_free, include_occupied_mask=True)
+                self.assertTrue((legacy['semantics'] == FREE).all())
+                self.assertFalse(legacy['occupied_mask'].any())
 
 
 class DynamicFreeVoteTests(unittest.TestCase):

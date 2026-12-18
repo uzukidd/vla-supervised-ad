@@ -327,7 +327,7 @@ def _ego_roof_cells(shape, lower, resolution, roof_bounds, sensor_origins):
 
 def visibility(semantics, occupied, raw_points, lidar_origin, cameras, lower, resolution, *,
                occlusion=True, refine=False, include_occupied_mask=False, exclude_ego_roof=False,
-               lidar_origins=None, voted_free=None):
+               lidar_origins=None, voted_free=None, full_frame_returns=None):
     """Return an Occ3D semantics volume and Boolean LiDAR and camera masks.
 
     Raw returns and physical sensor poses are in the grid's ego frame. Each
@@ -335,6 +335,8 @@ def visibility(semantics, occupied, raw_points, lidar_origin, cameras, lower, re
     uint8 mask of Occ3D classes at the native calibration resolution. ID 255
     denotes an unassigned image pixel. The optional preview mask preserves
     occupied geometry after refinement, including cells outside both masks.
+    When temporal free votes are supplied, full_frame_returns can veto them
+    using pre-FPS returns without adding points to occupancy or semantic votes.
     """
     semantics = np.asarray(semantics)
     occupied = np.asarray(occupied, dtype=bool)
@@ -393,6 +395,13 @@ def visibility(semantics, occupied, raw_points, lidar_origin, cameras, lower, re
         if voted_free.shape != shape:
             raise ValueError('Voted free mask must match the output grid')
         voted_free = voted_free.ravel().copy()
+        if full_frame_returns is not None:
+            measured = _points(full_frame_returns)
+            if exclude_ego_roof:
+                measured = measured[~_inside(measured, roof_lower, roof_upper)]
+            measured_cells, _ = _voxel_cells(measured, lower, lower + np.asarray(shape) * resolution,
+                                             resolution, shape)
+            voted_free[measured_cells] = False
         if excluded is not None:
             voted_free[excluded] = False
         occupied[voted_free] = False

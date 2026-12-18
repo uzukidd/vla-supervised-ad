@@ -104,8 +104,32 @@
     .summary strong { color: var(--ink); font-variant-numeric: tabular-nums; }
 
     .processing { border-top: 1px solid var(--line); margin-top: 17px; padding-top: 15px; display: grid; gap: 12px; }
-    .checks { display: flex; flex-wrap: wrap; gap: 9px 16px; }
+    .module-title { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
+    .module-list { min-width: 0; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+    .module { display: grid; grid-template-columns: auto minmax(42px, 1fr); align-items: center; }
+    .module:not([hidden]) ~ .module { border-top: 1px solid var(--line); }
+    .module > .check { padding: 10px 0 10px 13px; gap: 10px; font-weight: 600; }
+    .module > .check:has(:checked) { color: var(--brand); }
+    .module > .check:has(:disabled) { color: var(--muted); cursor: not-allowed; }
+    .module:has(.module-toggle[aria-expanded="true"]) { background: #eef7f3; }
+    .module-toggle { display: flex; align-items: center; justify-content: flex-end; gap: 14px; align-self: stretch; min-width: 0; min-height: 44px; padding: 0 16px 0 10px; background: transparent; color: var(--muted); border: 0; font-size: .81rem; }
+    .module-toggle:hover { color: var(--brand); background: linear-gradient(90deg, transparent, var(--mint)); }
+    .module-toggle:focus-visible { outline-offset: -3px; }
+    .module-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .module-toggle::after { content: ''; flex: none; border-block: 5px solid transparent; border-left: 7px solid currentColor; }
+    .module-toggle[aria-expanded="true"]::after { transform: rotate(90deg); color: var(--brand); }
+    .module-options { grid-column: 1 / -1; padding: 14px 16px 15px 39px; display: grid; gap: 10px; min-width: 0; background: #f8fafb; border-top: 1px solid #e6ecef; }
+    .module-options p { color: var(--muted); font-size: .84rem; overflow-wrap: anywhere; }
+    @media (max-width: 600px) {
+      .module-toggle span { display: none; }
+      .module-options { padding: 12px; }
+      .module-options .fields { grid-template-columns: minmax(0, 1fr); }
+      .module > .check { font-size: .82rem; padding-left: 9px; gap: 7px; }
+    }
     .check { display: inline-flex; align-items: center; gap: 7px; min-height: 29px; font-size: .87rem; cursor: pointer; }
+    .tracking-choices { display: flex; flex-wrap: wrap; gap: 8px; }
+    .tracking-choices .check { padding: 6px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); }
+    .tracking-choices .check:has(:checked) { border-color: #8fcab4; color: var(--brand); background: var(--mint); }
     .class-list { display: grid; gap: 8px; margin-top: 10px; }
     .class-row { display: grid; grid-template-columns: minmax(85px, 1fr) minmax(85px, 1fr) 49px minmax(128px, 1.65fr) auto; gap: 8px; align-items: end; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: #f8fafb; }
     .class-row input[type="color"] { padding: 4px; }
@@ -220,9 +244,7 @@
               <label class="field">输出帧数上限<input class="control mono" id="samples" type="number" min="0" step="1" value="1" required><small>0 输出全部剩余帧。静态融合使用对应场景的全部关键帧。</small></label>
               <label class="field">起始帧偏移<input class="control mono" id="startIndex" type="number" min="0" step="1" value="0" required><small>从 0 计数，按场景名称排序后连续计数</small></label>
               <label class="field">计算设备<select class="control" id="device"><option value="cuda">CUDA · GPU</option><option value="cpu">CPU</option></select></label>
-              
-              <label class="field">检测框后端<select class="control" id="boxBackend"><option value="auto">自动 · auto</option><option value="reference">参考实现 · reference</option><option value="cuda">CUDA · cuda</option><option value="compatible">兼容模式 · compatible</option></select></label>
-              <label class="field">检测框分数阈值<input class="control mono" id="boxScoreThreshold" type="number" min="0" max="1" step="any" value="0.3" required></label>
+
             </div>
             <div class="processing" aria-labelledby="gridTitle">
               <h3 id="gridTitle">体素网格</h3>
@@ -238,25 +260,88 @@
               <p class="muted small" id="gridSummary" aria-live="polite"></p>
             </div>
             <div class="processing">
-              <h3>处理模块</h3>
-              <div class="checks">
-                <label class="check"><input id="occlusion" type="checkbox" checked> 遮挡推理</label>
-                <label class="check"><input id="knn" type="checkbox"> KNN 填补</label>
-                <label class="check"><input id="fps" type="checkbox"> FPS 最远点采样</label>
-                <label class="check"><input id="dynamic_densification" type="checkbox" checked aria-describedby="dynamicDensificationHelp"> 动态物体稠密化</label>
-                <label class="check"><input id="occupancy_vote" type="checkbox"> 占据投票</label>
-                <label class="check"><input id="refine" type="checkbox" aria-describedby="refineHelp"> 图像细化</label>
+              <div class="module-title"><h3 id="modulesTitle">处理模块</h3><span class="muted small">勾选启用 · 点击右侧三角查看参数和说明</span></div>
+              <div class="module-list" id="modules" role="group" aria-labelledby="modulesTitle">
+                <div class="module">
+                  <label class="check"><input id="bevfusion" type="checkbox" checked aria-describedby="bevfusionHelp"> BEVFusion + 卡尔曼关联</label>
+                  <div class="module-options">
+                    <div class="fields">
+                      <label class="field">检测框后端<select class="control" id="boxBackend"><option value="auto">自动 · auto</option><option value="reference">参考实现 · reference</option><option value="cuda">CUDA · cuda</option><option value="compatible">兼容模式 · compatible</option></select></label>
+                      <label class="field">检测框分数阈值<input class="control mono" id="boxScoreThreshold" type="number" min="0" max="1" step="any" value="0.3" required></label>
+                    </div>
+                    <p id="bevfusionHelp">关闭后跳过三维检测、卡尔曼关联和检测框模板稠密化。仍可单独开启 SAM 3 跟踪。</p>
+                  </div>
+                </div>
+                <div class="module" id="sam3TrackingOption">
+                  <label class="check"><input id="sam3_tracking" type="checkbox" aria-describedby="sam3TrackingHelp"> SAM 3 跨帧与跨相机跟踪</label>
+                  <div class="module-options">
+                    <div class="field" id="trackingTitle">跟踪类别（可多选）</div>
+                    <div class="tracking-choices" id="trackingChoices" role="group" aria-labelledby="trackingTitle"></div>
+                    <input id="sam3_track_classes" type="hidden" value="pedestrian">
+                    <label class="check"><input type="checkbox" id="sam3_reuse_prompts" aria-describedby="reusePromptsHelp"> 复用“类别与提示词”的全部提示词，叠加视频语义</label>
+                    <p id="reusePromptsHelp"></p>
+                    <p id="sam3TrackingHelp">支持 nuScenes 和 VLA，仅限 CUDA。上方多选项决定哪些动态类别参与实例跟踪。</p>
+                  </div>
+                </div>
+                <div class="module">
+                  <label class="check"><input id="motion_smoothing" type="checkbox" aria-describedby="motionHelp"> KF/EKF + RTS 轨迹平滑</label>
+                  <div class="module-options"><p id="motionHelp">需要开启 BEVFusion 或 SAM 3 跟踪。行人使用 KF，车辆使用 CTRV-EKF，再通过 RTS 平滑整段轨迹。3D 预览显示运动方向和速度，短缺口标记为插值，不改写占据标签。</p></div>
+                </div>
+                <div class="module" id="vlaProjectionOption" hidden>
+                  <label class="check"><input id="vla_side_projection" type="checkbox" aria-describedby="vlaProjectionHelp"> 前后 LiDAR 补投侧相机</label>
+                  <div class="module-options">
+                    <label class="field">最小投影深度（m）<input class="control mono" id="min_depth" type="number" min="0" max="5" step="any" value="0.2" required><small>适用于所有 VLA 相机，即使关闭补投也生效。仅投影光轴深度大于此值的点。</small></label>
+                    <p id="vlaProjectionHelp">保留左右 LiDAR 投影，前雷达额外投到左前、右前相机，后雷达额外投到左后、右后相机。</p>
+                  </div>
+                </div>
+                <div class="module">
+                  <label class="check"><input id="fps" type="checkbox"> FPS 最远点采样</label>
+                  <div class="module-options">
+                    <div class="fields">
+                      <label class="field">动态点采样方式<select class="control" id="dynamic_sampling">
+                        <option value="voxel">静态 FPS + 动态体素采样</option>
+                        <option value="keep">静态 FPS + 动态点全保留</option>
+                        <option value="global">全局 FPS（旧版）</option>
+                      </select></label>
+                      <label class="field">FPS 采样点数<input class="control mono" id="fps_points" type="number" min="1" max="1000000" step="1" value="40000" required></label>
+                      <label class="field">动态采样体素边长（m）<input class="control mono" id="dynamic_voxel_size" type="number" min="0.000001" max="100" step="any" value="0.05" required><small>按实例和语义分别采样，不改变输出网格。</small></label>
+                    </div>
+                    <p>在语义标注后、KNN 前执行。分开采样时，点数只限制每帧静态点，动态点另计。关闭 FPS 则保留全部点。</p>
+                  </div>
+                </div>
+                <div class="module">
+                  <label class="check"><input id="knn" type="checkbox"> KNN 填补</label>
+                  <div class="module-options">
+                    <div class="fields">
+                      <label class="field">KNN 邻居数<input class="control mono" id="knn_k" type="number" min="1" max="128" step="1" value="5" required></label>
+                      <label class="field">KNN 搜索半径（m）<input class="control mono" id="knn_radius" type="number" min="0.000001" max="100" step="any" value="0.6" required></label>
+                      <label class="field">KNN 最少邻居数<input class="control mono" id="knn_min_neighbors" type="number" min="1" max="5" step="1" value="3" required><small>不能超过 KNN 邻居数。</small></label>
+                    </div>
+                  </div>
+                </div>
+                <div class="module">
+                  <label class="check"><input id="dynamic_densification" type="checkbox" checked aria-describedby="dynamicDensificationHelp"> 动态物体稠密化</label>
+                  <div class="module-options"><p id="dynamicDensificationHelp">需要 BEVFusion 检测框。关闭后，动态物体只使用本帧点，不叠加轨迹模板。静态底图融合不变。</p></div>
+                </div>
+                <div class="module">
+                  <label class="check"><input id="occupancy_vote" type="checkbox"> 占据投票</label>
+                  <div class="module-options">
+                    <label class="field">空闲帧阈值（%）<input class="control mono" id="occupancy_vote_percent" type="number" min="0" max="100" step="any" value="50" required><small>空闲帧数 / 实际观测帧数（空闲 + 命中），严格超过此值标 free。未观测帧不计入。</small></label>
+                  </div>
+                </div>
+                <div class="module">
+                  <label class="check"><input id="legacy_occupancy_vote" type="checkbox" disabled aria-describedby="legacyOccupancyVoteHelp"> 沿用旧版占据投票</label>
+                  <div class="module-options"><p id="legacyOccupancyVoteHelp">仅在开启占据投票时生效。旧版允许跨帧 free 覆盖本帧实测命中，仍保护动态物体体素。</p></div>
+                </div>
+                <div class="module">
+                  <label class="check"><input id="occlusion" type="checkbox" checked> 遮挡推理</label>
+                  <div class="module-options"><p>判断相机视线是否被占据体素遮挡。关闭后，图像细化也会关闭。</p></div>
+                </div>
+                <div class="module">
+                  <label class="check"><input id="refine" type="checkbox" aria-describedby="refineHelp"> 图像细化</label>
+                  <div class="module-options"><p id="refineHelp">需要开启遮挡推理。使用相机图像的语义结果细化体素标签。</p></div>
+                </div>
               </div>
-              <div class="fields">
-                <label class="field">FPS 采样点数<input class="control mono" id="fps_points" type="number" min="1" max="1000000" step="1" value="20000" required></label>
-                <label class="field">占据投票空闲帧阈值（%）<input class="control mono" id="occupancy_vote_percent" type="number" min="0" max="100" step="any" value="50" required><small>空闲帧数 / 实际观测帧数（空闲 + 命中），严格超过此值标 free。未观测帧不计入。</small></label>
-                 <label class="field">KNN 邻居数<input class="control mono" id="knn_k" type="number" min="1" max="128" step="1" value="5" required></label>
-                <label class="field">KNN 搜索半径（m）<input class="control mono" id="knn_radius" type="number" min="0.000001" max="100" step="any" value="0.6" required></label>
-                <label class="field">KNN 最少邻居数<input class="control mono" id="knn_min_neighbors" type="number" min="1" max="5" step="1" value="3" required><small>不能超过 KNN 邻居数。</small></label>
-              </div>
-              <p class="muted small">FPS 在点云标注后、KNN 填补前执行。采样和填补参数仅在启用对应模块时生效。</p>
-              <p class="muted small" id="dynamicDensificationHelp">关闭后，动态物体只使用本帧点，不叠加轨迹模板。静态底图融合不变。</p>
-              <p class="muted small" id="refineHelp">图像细化需要开启遮挡推理。</p>
             </div>
           </div>
         </section>
@@ -307,6 +392,7 @@
               <button class="button" id="exportConfig" type="button" disabled>导出 JSON</button>
               <input id="configFile" type="file" accept=".json,application/json" hidden>
             </div>
+            <p class="muted small">导出完整配置。导入时若找不到原数据集或版本，仅更新体素网格范围和边长。</p>
             <p class="message small muted" id="configStatus" role="status" hidden></p>
           </div>
         </section>
@@ -319,6 +405,15 @@
             <p class="message small error" id="exportError" role="status" hidden></p>
           </div>
           <div class="panel-foot small muted" id="rootRow" hidden>数据集导出根目录<code class="root-path" id="exportRoot"></code></div>
+        </section>
+
+        <section class="panel" aria-labelledby="packageTitle">
+          <header class="panel-head"><h2 id="packageTitle">发布压缩包</h2></header>
+          <div class="panel-body">
+            <label class="field">已导出的数据集<select class="control" id="packageSource" disabled><option value="">选择完成的数据集</option></select></label>
+            <button class="button full message" id="packageRun" type="button" disabled>创建自包含 ZIP</button>
+            <p class="message small error" id="packageError" role="status" hidden></p>
+          </div>
         </section>
 
         <section class="panel" aria-labelledby="historyTitle">
@@ -334,7 +429,7 @@
 
     const $ = id => document.getElementById(id);
     const activeStatuses = new Set(['starting', 'running', 'stopping']);
-    const runKinds = {occ3d_preview: 'Occ3D 预览', occ3d_export: 'Occ3D 数据集导出'};
+    const runKinds = {occ3d_preview: 'Occ3D 预览', occ3d_export: 'Occ3D 数据集导出', occ3d_package: 'Occ3D 发布打包'};
     const statusNames = {starting: '启动中', running: '运行中', stopping: '正在停止', completed: '已完成', failed: '失败', stopped: '已停止', interrupted: '已中断', queued: '排队中'};
     const statusLabel = status => statusNames[status] || status || '未知';
     const classColors = ['#428177', '#ad5e43', '#577fa5', '#9d6e9e', '#af883c', '#727c90'];
@@ -343,16 +438,22 @@
     const configVersion = 1;
     const generationFields = {
       samples: 'samples', start_index: 'startIndex', device: 'device',
+      motion_smoothing: 'motion_smoothing', disable_bevfusion: 'bevfusion',
       box_backend: 'boxBackend', box_score_threshold: 'boxScoreThreshold',
       occlusion: 'occlusion', refine: 'refine', fps: 'fps', fps_points: 'fps_points',
+      dynamic_sampling: 'dynamic_sampling', dynamic_voxel_size: 'dynamic_voxel_size', min_depth: 'min_depth',
       knn: 'knn', knn_k: 'knn_k', knn_radius: 'knn_radius', knn_min_neighbors: 'knn_min_neighbors',
       occupancy_vote: 'occupancy_vote', occupancy_vote_percent: 'occupancy_vote_percent',
+      sam3_tracking: 'sam3_tracking', sam3_track_classes: 'sam3_track_classes', sam3_reuse_prompts: 'sam3_reuse_prompts',
+      vla_side_projection: 'vla_side_projection',
       dynamic_densification: 'dynamic_densification',
+      legacy_occupancy_vote: 'legacy_occupancy_vote',
     };
     const state = {
       boot: null, datasets: [], scenes: [], selected: new Set(), selections: new Map(),
       sceneLoading: true, sceneError: '', sceneRequest: 0, configImporting: false,
       runs: [], viewId: '', detail: null, exportSource: '', exportOptions: null,
+      packageSource: '', packageOptions: null,
       historyKey: null, action: '', revision: 0, detailRequest: 0, timer: null, polling: false,
     };
 
@@ -493,6 +594,9 @@
       $('exportRun').disabled = locked || !state.exportSource;
       $('exportRun').textContent = state.action === 'export' ? '正在提交导出…' : '导出 Occ3D 数据集';
       $('exportSource').disabled = !state.exportOptions?.length || !!state.action;
+      $('packageSource').disabled = !state.packageOptions?.length || !!state.action;
+      $('packageRun').disabled = locked || !state.packageSource;
+      $('packageRun').textContent = state.action === 'package' ? '正在提交打包…' : '创建自包含 ZIP';
       $('viewActive').hidden = !active || active.id === state.viewId;
       const run = viewedRun();
       $('stopRun').hidden = !run || !activeStatuses.has(run.status);
@@ -544,6 +648,117 @@
       $('version').replaceChildren(...versions);
       $('version').value = version ?? source.version;
       $('version').disabled = versions.length < 2;
+      const isVla = $('version').value === 'vla';
+      $('vlaProjectionOption').hidden = !isVla;
+      $('vla_side_projection').disabled = $('min_depth').disabled = !isVla;
+      if (!isVla) $('vla_side_projection').checked = false;
+      syncTracking();
+    }
+
+    // Keep disclosure independent of the checkbox so parameters can be prepared before enabling a module.
+    function setupModules() {
+      for (const row of $('modules').children) {
+        const label = row.querySelector('.check');
+        const options = row.querySelector('.module-options');
+        const toggle = element('button', undefined, 'module-toggle');
+        toggle.type = 'button';
+        options.id = `${label.querySelector('input').id}-options`;
+        toggle.setAttribute('aria-controls', options.id);
+        toggle.setAttribute('aria-label', `${label.textContent.trim()}：参数与说明`);
+        toggle.append(element('span'));
+        label.after(toggle);
+        function expand(open) {
+          options.hidden = !open;
+          toggle.setAttribute('aria-expanded', String(open));
+        }
+        expand(false);
+        toggle.addEventListener('click', () => expand(options.hidden));
+        row.addEventListener('invalid', () => expand(true), true);
+      }
+    }
+
+    function updateModuleSummaries() {
+      const summary = {
+        bevfusion: `${$('boxBackend').value} · 阈值 ${$('boxScoreThreshold').value}`,
+        sam3_tracking: $('sam3_tracking').disabled ? '需要 CUDA' : ($('sam3_track_classes').value.split(',').join(' · ') || '请选择跟踪类别'),
+        motion_smoothing: $('motion_smoothing').disabled ? '需要跟踪源' : '方向与速度',
+        vla_side_projection: `最小深度 ${$('min_depth').value} m`,
+        fps: `${$('fps_points').value} 点 · ${$('dynamic_sampling').selectedOptions[0]?.textContent ?? ''}`,
+        knn: `K = ${$('knn_k').value} · 半径 ${$('knn_radius').value} m · 至少 ${$('knn_min_neighbors').value} 个`,
+        dynamic_densification: $('dynamic_densification').disabled ? '需要 BEVFusion' : '轨迹模板',
+        occupancy_vote: `空闲帧阈值 ${$('occupancy_vote_percent').value}%`,
+        legacy_occupancy_vote: $('legacy_occupancy_vote').disabled ? '需要占据投票' : '允许覆盖实测命中',
+        occlusion: '相机可见性',
+        refine: $('refine').disabled ? '需要遮挡推理' : '语义细化',
+      };
+      for (const [id, text] of Object.entries(summary)) {
+        $(id).closest('.module').querySelector('.module-toggle span').textContent = text;
+      }
+    }
+
+    function syncDetector(event) {
+      const disabled = !$('bevfusion').checked;
+      const dense = $('dynamic_densification');
+      if (event && disabled) dense.dataset.beforeDisable = String(dense.checked);
+      if (event && !disabled && dense.dataset.beforeDisable !== undefined) dense.checked = dense.dataset.beforeDisable === 'true';
+      if (!event || !disabled) delete dense.dataset.beforeDisable;
+      dense.disabled = disabled;
+      if (disabled) dense.checked = false;
+      syncMotion();
+    }
+
+    function syncMotion() {
+      const motion = $('motion_smoothing');
+      motion.disabled = !$('bevfusion').checked && !$('sam3_tracking').checked;
+      if (motion.disabled) motion.checked = false;
+    }
+
+    const trackingLabels = {pedestrian: '行人', person: '行人', vehicle: '车辆', bike: '两轮车', rider: '骑行者',
+      car: '小汽车', truck: '卡车', bus: '公交车', trailer: '挂车', construction_vehicle: '工程车', bicycle: '自行车', motorcycle: '摩托车'};
+
+    function trackingKeys(value) {
+      return value.split(',').map(name => name.trim().toLowerCase()).filter(Boolean);
+    }
+
+    function trackingOptions(classes) {
+      const allowed = new Set(state.boot?.sam3_dynamic_classes ?? Object.keys(trackingLabels));
+      return new Set(classes.map(row => row.name.trim().toLowerCase()).filter(name => allowed.has(name)));
+    }
+
+    function renderTrackingChoices() {
+      const choices = $('trackingChoices');
+      const selected = new Set(trackingKeys($('sam3_track_classes').value));
+      const options = trackingOptions(readClassFields());
+      choices.replaceChildren();
+      for (const name of options) {
+        const label = element('label', undefined, 'check');
+        const input = element('input');
+        input.type = 'checkbox';
+        input.value = name;
+        input.checked = selected.has(name);
+        label.append(input, trackingLabels[name] ? `${trackingLabels[name]} · ${name}` : name);
+        choices.append(label);
+      }
+      if (!options.size) choices.append(element('span', '请先在下方添加行人、车辆等动态类别。', 'muted small'));
+      $('sam3_track_classes').value = [...selected].filter(name => options.has(name)).join(',');
+      syncTracking();
+    }
+
+    function updatePromptCount() {
+      const count = readClassFields().reduce((sum, row) => sum + new Set(row.prompts.split('|').map(p => p.trim()).filter(Boolean)).size, 0);
+      $('reusePromptsHelp').textContent = `开启后，每路相机依次运行全部 ${count} 条提示词（含静态类别），每个场景共 ${count * 6} 次序列推理。视频分割覆盖对应区域，保留其余单帧语义。动态目标优先。`;
+    }
+
+    function syncTracking() {
+      const enabled = $('sam3_tracking');
+      enabled.disabled = $('device').value !== 'cuda';
+      if (enabled.disabled) enabled.checked = false;
+      $('sam3_reuse_prompts').disabled = !enabled.checked;
+      if (!enabled.checked) $('sam3_reuse_prompts').checked = false;
+      updatePromptCount();
+      enabled.setCustomValidity(enabled.checked && !$('sam3_track_classes').value ? '请至少勾选一个跟踪类别。' : '');
+      syncMotion();
+      updateModuleSummaries();
     }
 
     function sourceKey(datasetId, version) {
@@ -612,6 +827,7 @@
       remove.addEventListener('click', () => {
         const next = card.nextElementSibling || card.previousElementSibling;
         card.remove();
+        renderTrackingChoices();
         $('addClass').disabled = false;
         (next?.querySelector('[name="name"]') || $('addClass')).focus();
       });
@@ -655,9 +871,11 @@
     function setDefaults(defaults, occ3dDefaults) {
       const fallbacks = {
         samples: 1, start_index: 0, device: 'cuda', box_backend: 'auto', box_score_threshold: 0.3,
-        occlusion: true, refine: false, fps: false, fps_points: 20000,
+        occlusion: true, refine: false, fps: false, fps_points: 40000,
+        motion_smoothing: false, disable_bevfusion: false, sam3_tracking: false, sam3_reuse_prompts: false, sam3_track_classes: 'pedestrian',
+        dynamic_sampling: 'voxel', dynamic_voxel_size: 0.05, min_depth: 0.2,
         knn: false, knn_k: 5, knn_radius: 0.6, knn_min_neighbors: 3,
-        occupancy_vote: false, occupancy_vote_percent: 50, dynamic_densification: true,
+        occupancy_vote: false, occupancy_vote_percent: 50, dynamic_densification: true, legacy_occupancy_vote: false, vla_side_projection: false,
       };
       writeGenerationFields(Object.fromEntries(Object.keys(generationFields).map(
         key => [key, defaults[key] ?? occ3dDefaults[key] ?? fallbacks[key]],
@@ -667,11 +885,21 @@
     function writeGenerationFields(settings) {
       for (const [key, id] of Object.entries(generationFields)) {
         const field = $(id);
-        if (field.type === 'checkbox') field.checked = settings[key];
+        if (key === 'min_depth' && settings[key] === undefined) continue;
+        // The existing API and saved configurations store the negative BEVFusion flag.
+        if (field.type === 'checkbox') field.checked = key === 'disable_bevfusion' ? !settings[key] : settings[key];
         else field.value = settings[key];
       }
       syncRefinement();
       syncKnnLimit();
+      syncLegacyOccupancyVote();
+      syncSampling();
+      syncDetector();
+      syncTracking();
+    }
+
+    function syncSampling() {
+      $('dynamic_voxel_size').disabled = $('dynamic_sampling').value !== 'voxel';
     }
 
     function syncKnnLimit() {
@@ -679,17 +907,23 @@
       $('knn_min_neighbors').max = Number.isInteger(k) && k >= 1 && k <= 128 ? k : 128;
     }
 
+    function syncLegacyOccupancyVote() {
+      $('legacy_occupancy_vote').disabled = !$('occupancy_vote').checked;
+    }
+
     function syncRefinement() {
       $('refine').disabled = !$('occlusion').checked;
       if ($('refine').disabled) $('refine').checked = false;
     }
 
+    function hasDatasetVersion({dataset_id, version}) {
+      return state.datasets.some(source => source.id === dataset_id && source.versions.includes(version));
+    }
+
     function validateGeneration(settings) {
       if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('缺少生成设置。');
       const {dataset_id, version, scenes} = settings;
-      const source = state.datasets.find(item => item.id === dataset_id);
-      if (!source) throw new Error('当前服务不支持此配置的数据集。');
-      if (!source.versions.includes(version)) throw new Error('当前服务不支持此配置的数据集版本。');
+      if (!hasDatasetVersion(settings)) throw new Error('当前服务不支持此配置的数据集或版本。');
       if (!Array.isArray(scenes) || scenes.some(name => typeof name !== 'string' || !name.trim()) || new Set(scenes).size !== scenes.length) {
         throw new Error('场景必须是互不重复的非空名称列表。');
       }
@@ -702,14 +936,22 @@
       if (!Number.isFinite(settings.box_score_threshold) || settings.box_score_threshold < 0 || settings.box_score_threshold > 1) {
         throw new Error('检测框分数阈值必须在 0 至 1 之间。');
       }
-      for (const key of ['occlusion', 'refine', 'fps', 'knn', 'occupancy_vote', 'dynamic_densification']) {
+      for (const key of ['disable_bevfusion', 'occlusion', 'refine', 'fps', 'knn', 'occupancy_vote', 'dynamic_densification', 'legacy_occupancy_vote', 'vla_side_projection']) {
         if (typeof settings[key] !== 'boolean') throw new Error(`模块选项 ${key} 必须为布尔值。`);
       }
+      if (settings.vla_side_projection && version !== 'vla') throw new Error('前后 LiDAR 补投侧相机仅适用于 VLA 数据集。');
       if (settings.refine && !settings.occlusion) throw new Error('图像细化需要开启遮挡推理。');
       if (!Number.isFinite(settings.occupancy_vote_percent) || settings.occupancy_vote_percent < 0 || settings.occupancy_vote_percent > 100) {
         throw new Error('占据投票阈值必须在 0 至 100% 之间。');
       }
-      const {fps_points, knn_k, knn_radius, knn_min_neighbors} = settings;
+      const {fps_points, dynamic_sampling, dynamic_voxel_size, min_depth, knn_k, knn_radius, knn_min_neighbors} = settings;
+      if (!['voxel', 'keep', 'global'].includes(dynamic_sampling)) throw new Error('动态点采样方式无效。');
+      if (!Number.isFinite(dynamic_voxel_size) || dynamic_voxel_size < 0.000001 || dynamic_voxel_size > 100) {
+        throw new Error('动态采样体素边长必须在 0.000001 至 100 m 之间。');
+      }
+      if (version === 'vla' && (!Number.isFinite(min_depth) || min_depth < 0 || min_depth > 5)) {
+        throw new Error('最小投影深度必须在 0 至 5 m 之间。');
+      }
       if (!Number.isInteger(fps_points) || fps_points < 1 || fps_points > 1000000) throw new Error('FPS 采样点数必须是 1 至 1000000 之间的整数。');
       if (!Number.isInteger(knn_k) || knn_k < 1 || knn_k > 128) throw new Error('KNN 邻居数必须是 1 至 128 之间的整数。');
       if (!Number.isFinite(knn_radius) || knn_radius < 0.000001 || knn_radius > 100) throw new Error('KNN 搜索半径必须在 0.000001 至 100 m 之间。');
@@ -717,14 +959,34 @@
         throw new Error('KNN 最少邻居数必须是正整数，且不能超过 KNN 邻居数。');
       }
       const classes = validateClasses(settings.classes);
+      if (typeof settings.sam3_tracking !== 'boolean' || typeof settings.sam3_track_classes !== 'string') {
+        throw new Error('SAM 3 跟踪设置格式错误。');
+      }
+      if (typeof settings.motion_smoothing !== 'boolean') throw new Error('轨迹平滑选项必须是布尔值。');
+      if (settings.motion_smoothing && settings.disable_bevfusion && !settings.sam3_tracking) {
+        throw new Error('KF/EKF + RTS 需要开启 BEVFusion 或 SAM 3 跟踪。');
+      }
+      if (typeof settings.sam3_reuse_prompts !== 'boolean' || (settings.sam3_reuse_prompts && !settings.sam3_tracking)) {
+        throw new Error('复用提示词需要开启 SAM 3 跨帧跟踪。');
+      }
+      if (settings.sam3_tracking) {
+        if (settings.device !== 'cuda') throw new Error('SAM 3 跟踪需要 CUDA。');
+        const keys = trackingKeys(settings.sam3_track_classes);
+        const available = trackingOptions(classes);
+        if (!keys.length || new Set(keys).size !== keys.length || keys.some(name => !available.has(name))) {
+          throw new Error('请至少勾选一个已有的动态类别，且不能重复。');
+        }
+      }
       const {grid_lower, grid_upper, voxel_size} = validateGrid(settings);
       const fields = Object.fromEntries(Object.keys(generationFields).map(key => [key, settings[key]]));
+      if (version !== 'vla') delete fields.min_depth;
       return {dataset_id, version, scenes: [...scenes], classes, grid_lower, grid_upper, voxel_size, ...fields};
     }
 
     function serializeGeneration() {
       const fields = Object.fromEntries(Object.entries(generationFields).map(([key, id]) => {
         const field = $(id);
+        if (key === 'disable_bevfusion') return [key, !field.checked];
         return [key, field.type === 'checkbox' ? field.checked : field.type === 'number' ? field.valueAsNumber : field.value];
       }));
       return validateGeneration({
@@ -773,9 +1035,21 @@
         if (config?.format !== configFormat || config.schema_version !== configVersion) {
           throw new Error('不支持的 Occ3D 生成配置格式或版本。');
         }
+        if (!config.settings || typeof config.settings !== 'object' || Array.isArray(config.settings)) {
+          throw new Error('缺少生成设置。');
+        }
+        if (!hasDatasetVersion(config.settings)) {
+          const {grid_lower, grid_upper, voxel_size} = validateGrid(config.settings);
+          writeGrid(grid_lower, grid_upper, voxel_size);
+          renderGridSummary();
+          configStatus('未找到原数据集或版本，仅导入了 XYZ 上下界和体素边长。当前场景和其他设置保持不变。');
+          return;
+        }
         // Older version 1 configs omit newer module settings.
         const settings = validateGeneration({
-          occupancy_vote: false, occupancy_vote_percent: 50, dynamic_densification: true, ...config.settings,
+          motion_smoothing: false, disable_bevfusion: false, sam3_tracking: false, sam3_reuse_prompts: false, sam3_track_classes: 'pedestrian',
+          dynamic_sampling: 'voxel', dynamic_voxel_size: 0.05, min_depth: 0.2,
+          occupancy_vote: false, occupancy_vote_percent: 50, dynamic_densification: true, legacy_occupancy_vote: false, vla_side_projection: false, ...config.settings,
         });
         const scenes = await fetchScenes(settings.dataset_id, settings.version);
         const missing = unavailableScenes(settings.scenes, scenes);
@@ -795,6 +1069,7 @@
         writeGrid(settings.grid_lower, settings.grid_upper, settings.voxel_size);
         $('classRows').replaceChildren();
         settings.classes.forEach(row => addClass(row));
+        renderTrackingChoices();
         message('taskError', '');
         renderGridSummary();
         renderScenes();
@@ -862,7 +1137,7 @@
         link.hidden = run.status !== 'completed' || !result;
         if (result) link.href = result;
         else link.removeAttribute('href');
-        link.textContent = run.kind === 'occ3d_preview' ? '打开体素预览 ↗' : '查看导出报告 ↗';
+        link.textContent = run.kind === 'occ3d_preview' ? '打开体素预览 ↗' : run.kind === 'occ3d_export' ? '查看导出报告 ↗' : '下载发布压缩包 ↗';
         $('jobScenes').textContent = run.scenes?.length ? run.scenes.join('、') : '—';
         $('outputRow').hidden = !run.output_dir;
         $('jobOutput').textContent = run.output_dir || '';
@@ -926,6 +1201,28 @@
         $('exportSource').replaceChildren(placeholder, ...options);
       }
       $('exportSource').value = state.exportSource;
+    }
+
+    async function renderPackageSources() {
+      const select = $('packageSource');
+      try {
+        const rows = await api('/api/occ3d-exports');
+        const options = rows.map(row => {
+          const option = element('option', `${row.id} · ${row.dataset_id} · ${numberFormat.format(row.frames)} 帧`);
+          option.value = row.id;
+          return option;
+        });
+        const placeholder = element('option', '选择完成的数据集');
+        placeholder.value = '';
+        select.replaceChildren(placeholder, ...options);
+        state.packageOptions = rows.map(row => row.id);
+        if (!state.packageOptions.includes(state.packageSource)) state.packageSource = '';
+        select.value = state.packageSource;
+        updateControls();
+      } catch (error) {
+        state.packageOptions = [];
+        message('packageError', `数据集列表加载失败。${error.message}`);
+      }
     }
 
     function renderRuns() {
@@ -999,7 +1296,11 @@
       try {
         const data = await api('/api/state');
         if (revision !== state.revision) return;
+        const completedExports = new Set(state.runs.filter(run => run.kind === 'occ3d_export' && run.status === 'completed').map(run => run.id));
         setRuns(data.runs);
+        if (data.runs.some(run => run.kind === 'occ3d_export' && run.status === 'completed' && !completedExports.has(run.id))) {
+          await renderPackageSources();
+        }
         connection('online', '服务已连接');
         if (state.viewId) await loadRun(state.viewId);
         if (revision === state.revision) message('pollError', '');
@@ -1074,6 +1375,8 @@
         const grid = config.defaults_grid;
         writeGrid(grid.lower, grid.upper, grid.resolution);
         state.boot = config;
+        renderTrackingChoices();
+        await renderPackageSources();
         renderGridSummary();
         state.sceneLoading = false;
         $('sceneSearch').disabled = false;
@@ -1100,11 +1403,36 @@
         if ((settings.fps || settings.knn) && !Object.hasOwn(state.boot.defaults ?? {}, 'fps_points')) {
           throw new Error('当前服务还未加载 FPS 和可调 KNN。请重启 Occ3D 生成器后再提交任务。');
         }
+        if ((settings.fps && !Object.hasOwn(state.boot.defaults ?? {}, 'dynamic_sampling')) ||
+            (settings.version === 'vla' && !Object.hasOwn(state.boot.defaults ?? {}, 'min_depth'))) {
+          throw new Error('当前服务还未加载动态点采样或投影深度参数。请重启 Occ3D 生成器后再提交任务。');
+        }
+        if (settings.motion_smoothing && !Object.hasOwn(state.boot.defaults ?? {}, 'motion_smoothing')) {
+          throw new Error('请重启 Occ3D 生成器以加载 KF/EKF + RTS。');
+        }
+        if (settings.disable_bevfusion && !Object.hasOwn(state.boot.defaults ?? {}, 'disable_bevfusion')) {
+          throw new Error('当前服务还不支持禁用 BEVFusion。请重启 Occ3D 生成器后再提交任务。');
+        }
+        if (settings.sam3_reuse_prompts && !Object.hasOwn(state.boot.defaults ?? {}, 'sam3_reuse_prompts')) {
+          throw new Error('请重启 Occ3D 生成器以加载视频提示词复用。');
+        }
+        if (settings.sam3_tracking && settings.version !== 'vla' && !state.boot.sam3_dynamic_classes) {
+          throw new Error('请重启 Occ3D 生成器以加载 nuScenes 跨帧跟踪。');
+        }
+        if (settings.sam3_tracking && !Object.hasOwn(state.boot.defaults ?? {}, 'sam3_tracking')) {
+          throw new Error('请重启 Occ3D 生成器以加载 SAM 3 跨帧跟踪。');
+        }
+        if (settings.vla_side_projection && !Object.hasOwn(state.boot.defaults ?? {}, 'vla_side_projection')) {
+          throw new Error('当前服务还未加载前后 LiDAR 补投选项。请重启 Occ3D 生成器后再提交任务。');
+        }
         if (settings.occupancy_vote && !Object.hasOwn(state.boot.defaults ?? {}, 'occupancy_vote_percent')) {
           throw new Error('当前服务还未加载占据投票。请重启 Occ3D 生成器后再提交任务。');
         }
         if (!settings.dynamic_densification && !Object.hasOwn(state.boot.defaults ?? {}, 'dynamic_densification')) {
           throw new Error('当前服务还未加载动态物体稠密化开关。请重启 Occ3D 生成器后再提交任务。');
+        }
+        if (settings.occupancy_vote && settings.legacy_occupancy_vote && !Object.hasOwn(state.boot.defaults ?? {}, 'legacy_occupancy_vote')) {
+          throw new Error('当前服务还未加载旧版占据投票选项。请重启 Occ3D 生成器后再提交任务。');
         }
         if (!framePlan().planned) throw new Error('请检查帧数与起始偏移。起始偏移必须小于所选场景的总帧数。');
         submitRun('preview', '/api/start', settings, 'taskError');
@@ -1138,7 +1466,24 @@
     for (const id of [...gridFields.flat(), 'voxelSize']) $(id).addEventListener('input', renderGridSummary);
     $('samples').addEventListener('input', updateControls);
     $('startIndex').addEventListener('input', updateControls);
+    setupModules();
+    $('modules').addEventListener('input', updateModuleSummaries);
+    $('modules').addEventListener('change', updateModuleSummaries);
+    $('bevfusion').addEventListener('change', syncDetector);
+    $('sam3_tracking').addEventListener('change', syncTracking);
+    $('trackingChoices').addEventListener('change', () => {
+      $('sam3_track_classes').value = [...$('trackingChoices').querySelectorAll('input:checked')].map(el => el.value).join(',');
+      syncTracking();
+    });
+    $('classRows').addEventListener('input', event => {
+      if (event.target.name === 'name') renderTrackingChoices();
+      if (event.target.name === 'prompts') updatePromptCount();
+    });
+    $('device').addEventListener('change', syncTracking);
+    $('fps').addEventListener('change', syncSampling);
+    $('dynamic_sampling').addEventListener('change', syncSampling);
     $('occlusion').addEventListener('change', syncRefinement);
+    $('occupancy_vote').addEventListener('change', syncLegacyOccupancyVote);
     $('knn_k').addEventListener('input', syncKnnLimit);
     $('addClass').addEventListener('click', () => addClass({}, true));
     $('exportConfig').addEventListener('click', exportGeneration);
@@ -1163,6 +1508,14 @@
     });
     $('exportRun').addEventListener('click', () => {
       if (state.exportSource) submitRun('export', '/api/export-occ3d-dataset', {source_run_id: state.exportSource}, 'exportError');
+    });
+    $('packageSource').addEventListener('change', () => {
+      state.packageSource = $('packageSource').value;
+      message('packageError', '');
+      updateControls();
+    });
+    $('packageRun').addEventListener('click', () => {
+      if (state.packageSource) submitRun('package', '/api/package-occ3d-dataset', {source_dataset_id: state.packageSource}, 'packageError');
     });
     $('stopRun').addEventListener('click', () => {
       if (state.viewId) submitRun('stop', `/api/runs/${encodeURIComponent(state.viewId)}/stop`, {}, 'taskError');

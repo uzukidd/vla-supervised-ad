@@ -66,6 +66,8 @@ class _Track:
     footprint: np.ndarray
     last_seen_us: int
     observations: list = field(default_factory=list)
+    # A SAM object number is only meaningful within its scene/camera/concept.
+    camera_keys: dict = field(default_factory=dict)
 
     def predict(self, dt):
         transition = np.eye(4)
@@ -117,15 +119,26 @@ class SceneTracker:
                 predicted_xy = track.state[:2]
                 predicted_footprint = (track.footprint + predicted_xy).astype(np.float32)
                 for column, (center, footprint, category) in enumerate(detections):
-                    if category != track.category:
+                    keys = boxes[column].get('camera_keys', ())
+                    same = any(track.camera_keys.get(key[:2]) == key[2] for key in keys)
+                    if category != track.category and not (same and boxes[column]['class_id'] == track.class_id):
                         continue
                     difference = center[:2] - predicted_xy
-                    if difference @ difference > 6.0**2:
+                    # A persistent video ID is evidence, never permission to teleport.
+                    limit = 6.
+                    if (keys or track.camera_keys) and category in ('person', 'pedestrian'):
+                        limit = min(limit, .75 + 3. * (timestamp_us - track.last_seen_us) / 1e6)
+                    if difference @ difference > limit**2:
                         continue
                     distance = difference @ np.linalg.solve(covariance, difference)
                     if distance <= INNOVATION_GATE:
                         overlap = _iou(predicted_footprint, footprint)
-                        cost[row, column] = 0.7 * np.sqrt(distance / INNOVATION_GATE) + 0.3 * (1 - overlap)
+                        value = 0.7 * np.sqrt(distance / INNOVATION_GATE) + 0.3 * (1 - overlap)
+                        if same:
+                            value -= .45
+                        elif any(key[:2] in track.camera_keys for key in keys):
+                            value += .25
+                        cost[row, column] = value
             for row, column in enumerate(_hungarian(cost)):
                 if column < count:
                     matched[column] = self._active[row]
@@ -143,6 +156,11 @@ class SceneTracker:
                 track.correct(center)
                 track.footprint = footprint - center[:2]
                 track.last_seen_us = timestamp_us
+            for key in box.get('camera_keys', ()):
+                for other in self._active:
+                    if other is not track and other.camera_keys.get(key[:2]) == key[2]:
+                        del other.camera_keys[key[:2]]
+                track.camera_keys[key[:2]] = key[2]
             box['track_id'] = track.track_id
             track.observations.append({'frame_index': frame_index,
                                        'lidar_timestamp_us': timestamp_us,

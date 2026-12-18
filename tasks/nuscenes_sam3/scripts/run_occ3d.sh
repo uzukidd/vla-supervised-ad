@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generate an Occ3D preview or export a completed preview.
+# Generate, export or package an Occ3D dataset.
 set -euo pipefail
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd -- "$project_root"

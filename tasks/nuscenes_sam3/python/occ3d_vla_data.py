@@ -92,10 +92,14 @@ def scenes_for(root: str | Path) -> dict[str, Path]:
     candidates = [root] if direct else sorted(path.parent for path in root.glob('*/manifest.json'))
     scenes = {}
     for path in candidates:
-        manifest = _json(_asset(path, 'manifest.json'))
-        if not {'name', 'frames', 'bag', 'calibration_snapshot'} <= manifest.keys():
+        try:
+            manifest = _json(_asset(path, 'manifest.json'))
+            if not isinstance(manifest, dict) or not {'name', 'frames', 'bag', 'calibration_snapshot'} <= manifest.keys():
+                continue
+            name = _identifier(manifest['name'])
+        except (OSError, ValueError, RuntimeError):
+            # A broken or unrelated manifest must not hide other usable scenes.
             continue
-        name = _identifier(manifest['name'])
         if name in scenes:
             raise ValueError(f'Duplicate VLA scene {name!r} under {root}')
         scenes[name] = path
@@ -469,18 +473,34 @@ def _pointcloud(frame):
     return points[np.isfinite(points).all(axis=1)]
 
 
+def scene_index(root: Path):
+    """Check VLA metadata without reading images, point clouds or MCAP records."""
+    manifest = _json(_asset(root, 'manifest.json'))
+    if manifest['format_version'] != 1 or manifest['status'] != 'complete':
+        raise ValueError(f'Expected a completed version 1 VLA scene: {root}')
+    frames = _json(_asset(root, manifest['frames']))
+    if (frames['format_version'] != 1 or frames['time_basis'] != 'bag_receive_ns'
+            or not isinstance(frames['frames'], list) or not frames['frames']):
+        raise ValueError(f'Unsupported VLA frame manifest in {root}')
+    for row in frames['frames']:
+        if (not isinstance(row, dict) or not isinstance(row.get('cameras'), dict)
+                or not isinstance(row.get('lidars'), dict) or row['cameras'].keys() != set(CAMERA_NAMES)
+                or row['lidars'].keys() != set(LIDAR_NAMES)):
+            raise ValueError(f'Incomplete camera or LiDAR sample in {root}')
+    calibration = _asset(root, manifest['calibration_snapshot'], directory=True)
+    bag = _asset(root, manifest['bag'], directory=True)
+    _asset(calibration, 'preview.yaml')
+    _asset(bag, 'metadata.yaml')
+    return manifest, frames
+
+
 class VlaScene:
     """Load a scene manifest, relative planar poses, rectified cameras and merged LiDAR."""
 
     def __init__(self, root: str | Path):
         self.root = Path(root).resolve(strict=True)
-        manifest = _json(_asset(self.root, 'manifest.json'))
+        manifest, frames = scene_index(self.root)
         self.name = _identifier(manifest['name'])
-        if manifest['format_version'] != 1 or manifest['status'] != 'complete':
-            raise ValueError(f'Expected a completed version 1 VLA scene: {self.root}')
-        frames = _json(_asset(self.root, manifest['frames']))
-        if frames['format_version'] != 1 or frames['time_basis'] != 'bag_receive_ns' or not frames['frames']:
-            raise ValueError(f'Unsupported VLA frame manifest in {self.root}')
         rows = frames['frames']
         refs = [int(row['reference_time_ns']) for row in rows]
         tokens = [_identifier(row['frame_id']) for row in rows]
@@ -501,8 +521,6 @@ class VlaScene:
         camera_lags, lidar_lags, midpoint_offsets = [], [], []
         for row, reference_ns in zip(rows, refs):
             cameras, lidars = row['cameras'], row['lidars']
-            if cameras.keys() != set(CAMERA_NAMES) or lidars.keys() != set(LIDAR_NAMES):
-                raise ValueError(f'Incomplete camera or LiDAR sample {row["frame_id"]}')
             camera_times, lidar_times = {}, {}
             for name in CAMERA_NAMES:
                 camera = cameras[name]

@@ -1,4 +1,4 @@
-"""Preview and export Occ3D-nuScenes pseudo-labels from saved scene generations."""
+"""Preview, export, and package Occ3D pseudo-label datasets."""
 from __future__ import annotations
 
 import argparse
@@ -166,7 +166,8 @@ def _labels_for_box(labels, box, names, lookup):
     return mapped
 
 
-def _load_frame(directory, row, dataset, scene, scene_to_global, names, lookup, plane_ids, filterer, tracker, index):
+def _load_frame(directory, row, dataset, scene, scene_to_global, names, lookup, plane_ids, filterer, tracker, index,
+                *, video_sample=None, video_classes=None, video_dir=None, video_palette=None):
     token = _component(row['sample_token'])
     sample = dataset.tables['sample'][token]
     if dataset.tables['scene'][sample['scene_token']]['name'] != scene:
@@ -199,11 +200,26 @@ def _load_frame(directory, row, dataset, scene, scene_to_global, names, lookup, 
     # Keep direct SAM3 labels that survived cleaning. Adjacent-image fills in the
     # source run are excluded from the box majority and from the KNN donor set.
     direct = np.where(direct == filtered, direct, 0).astype(np.uint8)
-    box_report = _json(_contained(directory, row['bounding_box_file']))
-    if box_report.get('metadata', {}).get('source') != 'bevfusion_detection':
-        raise ValueError(f'{token} requires saved BEVFusion detector boxes')
-    tracked = _track_frame_points(xyz, direct, box_report['boxes'], names, lookup,
-                                  filterer, tracker, int(scan['timestamp']), index)
+    candidates = []
+    if isinstance(tracker, SceneTracker):
+        if not row.get('bounding_box_file'):
+            raise ValueError(f'{token} has no detector boxes; use --disable-bevfusion to preview without them')
+        box_report = _json(_contained(directory, row['bounding_box_file']))
+        if box_report.get('metadata', {}).get('source') != 'bevfusion_detection':
+            raise ValueError(f'{token} requires saved BEVFusion detector boxes')
+        candidates = box_report['boxes']
+    groups = []
+    if video_classes:
+        from tasks.nuscenes_sam3.python.occ3d_cross_camera import attach_video_tracks, merge_views, project_instances
+        observations = project_instances(video_sample, ego_xyz[keep], None, direct, video_dir, video_classes,
+                                         side_projection=False, min_depth=1.,
+                                         semantic_names=names if video_palette is not None else None)
+        groups = merge_views(observations, xyz)
+    tracked = _track_frame_points(xyz, direct, candidates, names, lookup,
+                                  filterer, tracker, int(scan['timestamp']), index, video_groups=groups)
+    if video_classes:
+        attach_video_tracks(tracked, observations, groups, video_classes, video_dir, video_sample, keep=keep)
+        tracked.update(video_sample=video_sample, video_dir=video_dir, video_palette=video_palette)
     return {'token': token, 'timestamp_us': int(scan['timestamp']), 'sample': sample,
             'lidar_to_ego': lidar_to_ego, 'ego_to_global': ego_to_global,
             'scene_to_ego': np.linalg.inv(ego_to_scene), 'lidar': scan, 'ego': ego,
@@ -211,10 +227,18 @@ def _load_frame(directory, row, dataset, scene, scene_to_global, names, lookup, 
             'ego_roof_returns_removed': int(roof_returns.sum()), **tracked}
 
 
-def _track_frame_points(xyz, direct, candidates, names, lookup, filterer, tracker, timestamp, index):
+def _track_frame_points(xyz, direct, candidates, names, lookup, filterer, tracker, timestamp, index, *, video_groups=()):
     candidates = [box for box in candidates if _support_names(box) is not None]
+    for group in video_groups:
+        rows = group['rows']
+        direct[rows[direct[rows] == 0]] = group['cid']
     boxes, samples, stats = filterer.filter(candidates, xyz, direct)
-    tracker.update(boxes, timestamp, index)
+    extra = []
+    if video_groups:
+        from tasks.nuscenes_sam3.python.occ3d_cross_camera import associate_boxes
+        extra = associate_boxes(video_groups, boxes, xyz)
+    if tracker is not None:
+        tracker.update([*boxes, *extra], timestamp, index)
     owner = np.zeros(len(xyz), dtype=np.int32)
     mutable_zone = np.zeros(len(xyz), dtype=bool)
     for box in candidates:
@@ -231,6 +255,12 @@ def _track_frame_points(xyz, direct, candidates, names, lookup, filterer, tracke
         owner[indices] = track_id
         mapped[indices] = _labels_for_box(direct[indices], box, names, lookup)
         local_points[track_id] = (local[take], mapped[indices].copy())
+    # No reliable rigid pose for a LiDAR-only cluster: keep its measured geometry
+    # and owner for sampling, but do not add it to the rigid object templates.
+    for group in video_groups:
+        if group['box'].get('source') == 'sam3_lidar':
+            rows = group['rows']
+            owner[rows[owner[rows] == 0]] = group['box']['track_id']
     source_dynamic = [cid for cid, name in names.items() if name in _DYNAMIC_NAMES]
     return {'labels': mapped, 'unlabeled': direct == 0, 'source_labels': direct,
             'source_dynamic': np.isin(direct, source_dynamic),
@@ -319,9 +349,48 @@ def _fill_scene_labels(records, static_scope, knn_options):
                 )
 
 
-def _sample_frame(record, count):
-    """Sample labeled observations while keeping ownership and track-local points aligned."""
-    indices = farthest_point_indices(record['xyz'], count)
+def _dynamic_mask(record):
+    # Retain unlabelled returns inside candidate boxes, but not known static surfaces.
+    labels = record['labels']
+    return (record['source_dynamic'] | np.isin(labels, DYNAMIC_IDS) | (record['owner'] != 0)
+            | (record['mutable_zone'] & ~np.isin(labels, STATIC_IDS)))
+
+
+def _dynamic_voxel_indices(record, rows, size):
+    """Keep a real return nearest each ego-voxel center, separately by track and class."""
+    if not len(rows):
+        return rows
+    scaled = _apply(record['xyz'][rows], record['scene_to_ego']) / size
+    cells = np.floor(scaled).astype(np.int64)
+    dist = np.square(scaled - cells - .5).sum(axis=1)
+    # Broad source classes such as vehicle and bike may both map to UNMAPPED.
+    keys = np.column_stack((cells, record['owner'][rows], record['labels'][rows], record['source_labels'][rows]))
+    order = np.lexsort((dist, *keys.T))
+    ordered = keys[order]
+    first = np.r_[True, np.any(ordered[1:] != ordered[:-1], axis=1)]
+    return rows[order[first]]
+
+
+def _sample_frame(record, count, mode='global', dynamic_voxel_size=.05):
+    """Sample by original index to keep labels, LiDAR origins and tracked points aligned."""
+    xyz = record['xyz']
+    if mode == 'global':
+        if len(xyz) <= count:
+            return
+        indices = farthest_point_indices(xyz, count)
+    else:
+        dynamic = _dynamic_mask(record)
+        static_rows = np.flatnonzero(~dynamic)
+        if len(static_rows) > count:
+            static_rows = static_rows[farthest_point_indices(xyz[static_rows], count)]
+        dynamic_rows = np.flatnonzero(dynamic)
+        # This mask indexes the original ego-frame returns, not the sampled cloud.
+        record['pre_sample_dynamic'] = dynamic
+        if mode == 'voxel':
+            dynamic_rows = _dynamic_voxel_indices(record, dynamic_rows, dynamic_voxel_size)
+        if len(static_rows) + len(dynamic_rows) == len(xyz):
+            return
+        indices = np.concatenate((static_rows, dynamic_rows))
     for key in ('xyz', 'labels', 'unlabeled', 'source_labels', 'source_dynamic', 'owner', 'mutable_zone'):
         record[key] = record[key][indices]
     record['sample_indices'] = indices
@@ -342,8 +411,7 @@ def _fuse_scene_points(records, static_scope, knn, modules=None):
     started = perf_counter()
     if modules['fps']:
         for record in records:
-            if len(record['xyz']) > modules['fps_points']:
-                _sample_frame(record, modules['fps_points'])
+            _sample_frame(record, modules['fps_points'], modules['dynamic_sampling'], modules['dynamic_voxel_size'])
     fps_seconds = perf_counter() - started if modules['fps'] else 0.
     sampled_points = sum(len(record['xyz']) for record in records)
 
@@ -359,10 +427,7 @@ def _fuse_scene_points(records, static_scope, knn, modules=None):
     scene_points, scene_labels = [], []
     for record in records:
         labels = record['labels']
-        # Preserve the known static classes inside candidate boxes. Ambiguous
-        # returns in those boxes stay with their source frame.
-        dynamic = (record['source_dynamic'] | np.isin(labels, DYNAMIC_IDS) | (record['owner'] != 0)
-                   | (record['mutable_zone'] & ~np.isin(labels, STATIC_IDS)))
+        dynamic = _dynamic_mask(record)
         record['dynamic'] = dynamic
         scene_points.append(record['xyz'][~dynamic])
         scene_labels.append(labels[~dynamic])
@@ -372,6 +437,14 @@ def _fuse_scene_points(records, static_scope, knn, modules=None):
     timers = {'fps_seconds': fps_seconds, 'input_points': input_points, 'sampled_points': sampled_points,
               'knn_seconds': knn_seconds, 'aggregation_seconds': perf_counter() - started}
     return scene_cloud, templates, timers
+
+
+def _vote_returns(record, full_xyz, legacy):
+    """Even legacy free voting must not erase pre-sampling dynamic evidence in split modes."""
+    if not legacy:
+        return full_xyz
+    dynamic = record.get('pre_sample_dynamic')
+    return full_xyz[dynamic] if dynamic is not None else None
 
 
 def _voxelize_frame(scene_cloud, record, templates, lower, upper, resolution, *, voted_free=None):
@@ -404,14 +477,19 @@ def _voxelize_frame(scene_cloud, record, templates, lower, upper, resolution, *,
     return semantics, occupied, voted_free
 
 
+def _motion_fields(record):
+    return {'motion_states': record['motion_states']} if 'motion_states' in record else {}
+
+
 def _viewer_frame_objects(record):
     transform = record['scene_to_ego']
     return {
+        **_motion_fields(record),
         'scene_to_ego': transform[:3].tolist(),
         'boxes': [
             {'track_id': box['track_id'],
              'corners_ego': _apply(np.asarray(box['corners_scene']), transform).tolist()}
-            for box in record['boxes']
+            for box in [*record['boxes'], *record.get('observed_clusters', ())]
         ],
     }
 
@@ -436,6 +514,10 @@ def _camera_overlay(thumb, mask, lookup, names, record, camera):
     width, height = thumb.size
     source_height, source_width = mask.shape
     source = np.asarray(Image.fromarray(mask).resize(thumb.size, Image.Resampling.NEAREST))
+    if record.get('video_palette') is not None:
+        # A source class such as vehicle has a display color even without a specific Occ3D subtype.
+        from shared.python.sam3 import overlay
+        return overlay(thumb, source, record['video_palette'], .5)
     mapped = lookup[source].copy()
     broad = {cid for cid, name in names.items() if name in ('vehicle', 'bike') and lookup[cid] == UNMAPPED}
     candidates = [box for box in record['boxes'] if box['class_id'] in broad and
@@ -463,7 +545,7 @@ def _camera_overlay(thumb, mask, lookup, names, record, camera):
     return Image.fromarray(pixels)
 
 
-def _write_camera_points(out, path, xyz_ego, classes, camera_to_ego, intrinsic, image_size, preview_size):
+def _write_camera_points(out, path, xyz_ego, classes, camera_to_ego, intrinsic, image_size, preview_size, *, min_depth=1.):
     """Project current-frame semantic LiDAR points into a transparent preview layer."""
     from tasks.nuscenes_sam3.python.scene_export import project_camera_points
 
@@ -472,7 +554,7 @@ def _write_camera_points(out, path, xyz_ego, classes, camera_to_ego, intrinsic, 
         raise ValueError('Projected LiDAR classes must align with XYZ points')
     scale = np.diag([preview_size[0] / image_size[0], preview_size[1] / image_size[1], 1.])
     camera = {'camera_to_global': camera_to_ego, 'intrinsic': scale @ intrinsic}
-    indices, pixels, _ = project_camera_points(xyz_ego, camera, preview_size)
+    indices, pixels, _ = project_camera_points(xyz_ego, camera, preview_size, min_depth=min_depth)
     # Color the nearest return per pixel; unmapped returns use the others color.
     labels = classes[indices]
     ids = np.where((labels >= 0) & (labels < len(CLASSES) - 1), labels, 0)
@@ -512,11 +594,25 @@ def _cameras(dataset, record, source_root, lookup, out, *, names, refine, xyz_eg
             if saved is None:
                 raise ValueError(f'Image refinement requires saved SAM3 masks for {token}')
             mask = _load_camera_mask(source_root, saved, channel, token, camera_token, (width, height))
+            if record.get('video_palette') is not None:
+                from tasks.nuscenes_sam3.python.occ3d_sam3_video import fused_camera_mask
+                sample = record['video_sample']
+                camera = next(cam for cam in sample.cameras if cam.name == channel)
+                mask = fused_camera_mask(mask, record['video_dir'], sample, camera, names)
             if refine:
                 inputs[-1]['mask'] = lookup[mask]
             overlay_path = path.with_name(f'{path.stem}_occ3d_overlay.jpg')
             _camera_overlay(thumbnail, mask, lookup, names, record, output).save(out / overlay_path, quality=90)
             view['overlay_src'] = overlay_path.as_posix()
+        if record.get('video_classes'):
+            from tasks.nuscenes_sam3.python.occ3d_sam3_video import track_overlay
+            sample = record['video_sample']
+            camera = next(cam for cam in sample.cameras if cam.name == channel)
+            linked = {(o['camera'], o['class_id'], o['local_id']): o['global_id'] for o in record['sam3_instances']}
+            track_path = path.with_name(f'{path.stem}_tracks.jpg')
+            track_overlay(thumbnail, record['video_dir'], sample, camera, record['video_classes'], linked).save(
+                out / track_path, quality=92)
+            view['tracks_src'] = track_path.as_posix()
         views.append(view)
         annotations[camera_token] = {
             'channel': channel, 'img_path': (Path('imgs') / channel / image_path.name).as_posix(),
@@ -610,19 +706,25 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
             split_source=None, class_map=None,
             grid_lower=LOWER, grid_upper=UPPER, voxel_size=RESOLUTION, target_tokens=None,
             fps=False, fps_points=MODULE_DEFAULTS['fps_points'], knn_k=MODULE_DEFAULTS['knn_k'],
+            dynamic_sampling=MODULE_DEFAULTS['dynamic_sampling'], dynamic_voxel_size=MODULE_DEFAULTS['dynamic_voxel_size'],
             knn_radius=MODULE_DEFAULTS['knn_radius'], knn_min_neighbors=MODULE_DEFAULTS['knn_min_neighbors'],
             occupancy_vote=False, occupancy_vote_percent=MODULE_DEFAULTS['occupancy_vote_percent'],
-            dynamic_densification=MODULE_DEFAULTS['dynamic_densification']):
+            disable_bevfusion=False, motion_smoothing=False, dynamic_densification=MODULE_DEFAULTS['dynamic_densification'],
+            legacy_occupancy_vote=False, video_classes=None, video_dir=None, video_categories=None):
     """Fuse saved scene observations and optionally emit a subset of the keyframes."""
     from tasks.nuscenes_sam3.python.occ3d_voxels import visibility
 
     start = perf_counter()
     if static_scope not in ('all_static', 'surfaces') or (refine and not occlusion):
         raise ValueError('Use a valid static scope and enable occlusion when refining')
-    modules = module_config(dict(fps=fps, fps_points=fps_points, knn_k=knn_k,
+    if motion_smoothing and disable_bevfusion and not video_classes:
+        raise ValueError('KF/EKF + RTS 需要开启 BEVFusion 或 SAM 3 跟踪')
+    modules = module_config(dict(motion_smoothing=motion_smoothing, fps=fps, fps_points=fps_points, knn_k=knn_k,
+                                 dynamic_sampling=dynamic_sampling, dynamic_voxel_size=dynamic_voxel_size,
                                  knn_radius=knn_radius, knn_min_neighbors=knn_min_neighbors,
                                  occupancy_vote=occupancy_vote, occupancy_vote_percent=occupancy_vote_percent,
-                                 dynamic_densification=dynamic_densification))
+                                 disable_bevfusion=disable_bevfusion, dynamic_densification=dynamic_densification,
+                                 legacy_occupancy_vote=legacy_occupancy_vote))
     grid = grid_config(grid_lower, grid_upper, voxel_size)
     lower, upper, resolution = (grid[key] for key in ('lower', 'upper', 'resolution'))
     source = Path(input_dir).resolve(strict=True)
@@ -664,6 +766,26 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
                                     'voxel_exclusion': 'roof envelope and current sensor origin cells'},
                 'label_type': 'pseudo_labels', 'scene_reports': {},
                 'scene_fusion': SCENE_FUSION if modules['dynamic_densification'] else SCENE_FUSION_CURRENT_DYNAMIC}
+    video_samples = {}
+    if video_classes:
+        from tasks.nuscenes_sam3.python.occ3d_sam3_video import NuVideoScene, run_video
+        from tasks.nuscenes_sam3.python.occ3d_cross_camera import Sam3IdTracker
+
+        video_dir = Path(video_dir) if video_dir is not None else out / 'sam3_video'
+        video_dir.mkdir(parents=True, exist_ok=False)
+        video_scenes = []
+        for _, saved in selected:
+            names, _ = _taxonomy(saved, overrides)
+            if any(names.get(cid) != name for cid, name in video_classes.items()):
+                raise ValueError(f'SAM 3 tracking classes differ from saved labels for {saved["scene"]}')
+            video_scene = NuVideoScene(dataset, saved)
+            video_scenes.append(video_scene)
+            video_samples.update((sample.token, sample) for sample in video_scene.samples)
+        manifest['options'].update(sam3_tracking=True, sam3_track_classes=list(video_classes.values()),
+                                   sam3_reuse_prompts=bool(video_categories))
+        count = sum(len(c.prompts) for c in video_categories) if video_categories else len(video_classes)
+        print(f'OCC3D_STAGE sam3_tracking {len(video_samples)} frames, {count} concepts', flush=True)
+        run_video(video_scenes, video_classes, video_dir, categories=video_categories)
     save_json(out / 'manifest.json', manifest)
     viewer = {'grid': grid, 'classes': list(CLASSES), 'colors': list(OCC3D_COLORS), 'frames': [], 'tracks_by_scene': {}}
     seen = set()
@@ -684,9 +806,25 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
         if not rows:
             raise ValueError(f'No frames in {scene}')
         begin = perf_counter()
-        tracker, filterer = SceneTracker(), ObjectPointClouds(names)
-        records = [_load_frame(directory, row, dataset, scene, scene_to_global, names, lookup, plane_ids, filterer, tracker, index)
+        video_palette = None
+        if video_categories:
+            from tasks.nuscenes_sam3.python.semantic_schema import palette_for
+            video_palette = palette_for(names)
+            for row in source_manifest['classes']:
+                if 'color_rgb' in row:
+                    video_palette[int(row['id'])] = row['color_rgb']
+        tracker = None if disable_bevfusion else SceneTracker()
+        if disable_bevfusion and video_classes:
+            tracker = Sam3IdTracker()
+        filterer = ObjectPointClouds(names)
+        records = [_load_frame(directory, row, dataset, scene, scene_to_global, names, lookup, plane_ids, filterer,
+                               tracker, index, video_sample=video_samples.get(row['sample_token']),
+                               video_classes=video_classes, video_dir=video_dir, video_palette=video_palette)
                    for index, row in enumerate(rows)]
+        tracks = tracker.tracks() if tracker is not None else []
+        if motion_smoothing:
+            from tasks.nuscenes_sam3.python.occ3d_motion import smooth_tracks
+            smooth_tracks(records, tracks)
         load_seconds = perf_counter() - begin
         output_records = records if output_tokens is None else [
             record for record in records if record['token'] in output_tokens
@@ -711,7 +849,7 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
                   'source_class_mapping': {name: CLASSES[lookup[cid]] if lookup[cid] != UNMAPPED else None
                                            for cid, name in names.items()}, **timers}
         manifest['scene_reports'][scene] = report
-        viewer['tracks_by_scene'][scene] = tracker.tracks()
+        viewer['tracks_by_scene'][scene] = tracks
         for record in output_records:
             frame_started = perf_counter()
             token = record['token']
@@ -733,7 +871,8 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
                 scene_cloud, record, templates, lower, upper, resolution, voted_free=voted_free)
             origin = record['lidar_to_ego'][:3, 3]
             options = (semantics, occupied, raw, origin, cameras, lower, resolution)
-            vote_options = {'voted_free': voted_free}
+            vote_options = {'voted_free': voted_free,
+                            'full_frame_returns': _vote_returns(record, direct_xyz, legacy_occupancy_vote)}
             labels = visibility(*options, occlusion=occlusion, refine=refine,
                                 include_occupied_mask=True, exclude_ego_roof=True, **vote_options)
             archive = frame_folder / 'labels.npz'
@@ -757,6 +896,8 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
                 'ego_pose': {key: record['ego'][key] for key in ('translation', 'rotation')},
                 'lidar': {'token': record['lidar']['token'], 'path': record['lidar']['filename'],
                           'lidar_to_ego': record['lidar_to_ego'].tolist()},
+                **_motion_fields(record),
+                **({'sam3_instances': record['sam3_instances']} if 'sam3_instances' in record else {}),
                 'camera_sensor': camera_metadata, 'statistics': _label_stats(labels),
                 'ego_roof_returns_removed': record['ego_roof_returns_removed'],
                 'box_filter': record['box_filter'], 'elapsed_seconds': round(perf_counter() - frame_started, 3),
@@ -833,7 +974,10 @@ def export(input_dir, output_dir):
         camera_sensor = {}
         for camera_token, camera in frame['camera_sensor'].items():
             image_path = _contained(dataset, camera['source_path'])
-            media_path = Path('imgs') / _component(camera['channel']) / image_path.name
+            image_name = image_path.name
+            if dataset_id == 'vla':
+                image_name = f'{scene}__{image_name}'
+            media_path = Path('imgs') / _component(camera['channel']) / image_name
             _link(image_path, out / media_path)
             camera_sensor[_component(camera_token)] = {key: value for key, value in camera.items() if key != 'source_path'}
             camera_sensor[camera_token]['img_path'] = media_path.as_posix()
@@ -856,11 +1000,13 @@ def export(input_dir, output_dir):
             _link(lidar_source, out / lidar_path)
             lidar['path'] = lidar_path.as_posix()
             lidar_metadata = {'lidar_sensor': lidar}
+        if 'sam3_instances' in frame:
+            lidar_metadata['sam3_instances'] = frame['sam3_instances']
         scene_info = scenes.setdefault(scene, {})
         previous = next(reversed(scene_info), '')
         scene_info[token] = {'timestamp': str(frame['timestamp_us']), 'camera_sensor': camera_sensor,
                              'ego_pose': frame['ego_pose'], 'gt_path': label_path.as_posix(),
-                             'prev': previous, 'next': '', **lidar_metadata}
+                             'prev': previous, 'next': '', **lidar_metadata, **_motion_fields(frame)}
         if previous:
             scene_info[previous]['next'] = token
         print(f'OCC3D_FRAME {scene} {token}', flush=True)
@@ -886,9 +1032,12 @@ def main(argv=None):
     stages = parser.add_subparsers(dest='stage', required=True)
     build = stages.add_parser('preview')
     save = stages.add_parser('export')
-    for stage in (build, save):
+    package = stages.add_parser('package')
+    for stage in (build, save, package):
         stage.add_argument('--input-dir', type=Path, required=True)
         stage.add_argument('--output-dir', type=Path, required=True)
+    package.add_argument('--media-root', type=Path,
+                         help='Require dereferenced sensor links to resolve under this dataset root')
     build.add_argument('--dataset-dir', type=Path, default=ROOT / 'datasets/nuscenes')
     build.add_argument('--version', choices=('v1.0-mini', 'v1.0-trainval'), default='v1.0-mini')
     build.add_argument('--scenes', nargs='+')
@@ -911,7 +1060,12 @@ def main(argv=None):
                 grid_lower=args.grid_lower, grid_upper=args.grid_upper, voxel_size=args.voxel_size,
                 **module_config(vars(args)))
     else:
-        export(args.input_dir, args.output_dir)
+        if args.stage == 'export':
+            export(args.input_dir, args.output_dir)
+        else:
+            from tasks.nuscenes_sam3.python.occ3d_package import package_export
+
+            package_export(args.input_dir, args.output_dir, media_root=args.media_root)
     print(f'OCC3D_DONE {args.output_dir}', flush=True)
 
 

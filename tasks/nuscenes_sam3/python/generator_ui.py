@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -51,7 +52,7 @@ DATASET_VERSIONS=('v1.0-mini','v1.0-trainval')
 LABEL_SOURCES=('occupancy_flat_fused','elevation_fill_flat_fused')
 OCC3D_DEFAULTS={'static_scope':'all_static','occlusion':True,'knn':False,'refine':False}
 OCC3D_MODULE='tasks.nuscenes_sam3.python.occ3d_generator'
-OCC3D_RESULTS={'occ3d_preview':'index.html','occ3d_export':'report.json'}
+OCC3D_RESULTS={'occ3d_preview':'index.html','occ3d_export':'report.json','occ3d_package':'package.zip'}
 SCENE_NAME=re.compile(r'scene-[A-Za-z0-9_-]+')
 JOB_ID=re.compile(r'[A-Za-z0-9_-]+')
 BOX_DEFAULTS={'box_model_root':'/mnt/d/Workplace/bevfusion_pytorch',
@@ -104,8 +105,8 @@ def dataset_scenes(dataset_dir,version='v1.0-mini'):
     return scenes
 
 
-def initial_config(dataset_dir,classes_file,version='v1.0-mini'):
-    scenes=dataset_scenes(dataset_dir,version)
+def initial_config(dataset_dir,classes_file,version='v1.0-mini',*,scenes=None):
+    if scenes is None:scenes=dataset_scenes(dataset_dir,version)
     return {'version':version,'classes':[{'name':name,'display_name':ZH.get(name,name),'prompts':' | '.join(prompts),'plane':name in ('sidewalk','road')} for name,prompts in parse_class_file(classes_file)],
             'scenes':scenes,'defaults':{**BOX_DEFAULTS,'samples':1,'start_index':0,'map_resolution':.2,'bev_resolution':.2,'bev_roi_size':100.,'max_edge':6.,'compute_polygon':False,'compute_grid_projection':False,'grid_projection_samples':3,'grid_projection_max_distance':80.,'compute_elevation_fill':False,'elevation_fill_radius':2,'elevation_fill_max_distance':80.,'occupancy_resolution':.5,'device':'cuda','point_filter':validate_filter(None),'temporal_relabel':validate_temporal(None)}}
 
@@ -238,14 +239,15 @@ def command_for(config,dataset_dir,classes_file,output):
 class Generator:
     require_planes = True
 
-    def __init__(self,dataset_dir,classes_file,output_root,bev_dataset_root=None,occ3d_dataset_root=None):
+    def __init__(self,dataset_dir,classes_file,output_root,bev_dataset_root=None,occ3d_dataset_root=None,
+                 *,versions=None,scenes=None):
         self.dataset_dir=Path(dataset_dir).resolve();self.classes_file=Path(classes_file).resolve()
         self.bev_dataset_root=Path(bev_dataset_root if bev_dataset_root is not None else ROOT/'output/bev_dataset').resolve()
         self.occ3d_dataset_root=Path(occ3d_dataset_root if occ3d_dataset_root is not None else ROOT/'output/occ3d_dataset').resolve()
-        versions=installed_versions(self.dataset_dir)
+        if versions is None:versions=installed_versions(self.dataset_dir)
         if not versions:raise FileNotFoundError(f'没有可用的nuScenes元数据版本 / No supported nuScenes metadata under {self.dataset_dir}')
         bootstrap_version='v1.0-mini' if 'v1.0-mini' in versions else versions[0]
-        self.output_root=Path(output_root).resolve();self.bootstrap=dict(initial_config(self.dataset_dir,self.classes_file,bootstrap_version))
+        self.output_root=Path(output_root).resolve();self.bootstrap=dict(initial_config(self.dataset_dir,self.classes_file,bootstrap_version,scenes=scenes))
         self.bootstrap['versions']=versions
         self.bootstrap['classes']=validated_classes(self.bootstrap['classes'],require_planes=self.require_planes)
         self.bootstrap['bev_dataset_root']=str(self.bev_dataset_root)
@@ -254,7 +256,7 @@ class Generator:
         self.bootstrap['capabilities']={'class_persistence':True,'class_display_names':True,'class_colors':True,'grid_projection':True,'bev_dataset_export':True,'temporal_relabel':True,'occ3d_preview':True,'occ3d_dataset_export':True}
         self.token=secrets.token_urlsafe(32);self.runs={};self.lock=threading.RLock()
         self.scene_lock=threading.RLock()
-        self.scene_cache={bootstrap_version:self.bootstrap['scenes']}
+        self.scene_cache={(self.dataset_dir,bootstrap_version):self.bootstrap['scenes']}
         self.output_root.mkdir(parents=True,exist_ok=True)
         self.classes_path=self.output_root/'semantic_classes.json'
         self.bootstrap['classes_path']=str(self.classes_path)
@@ -273,9 +275,13 @@ class Generator:
 
     def scenes_for(self,version):
         if version not in self.bootstrap['versions']:raise ValueError('所选数据版本未安装或元数据不完整 / Dataset version is not installed')
+        return self._cached_scenes(self.dataset_dir,version)
+
+    def _cached_scenes(self,root,version):
+        key=(root,version)
         with self.scene_lock:
-            if version not in self.scene_cache:self.scene_cache[version]=dataset_scenes(self.dataset_dir,version)
-            return {'version':version,'scenes':self.scene_cache[version]}
+            if key not in self.scene_cache:self.scene_cache[key]=dataset_scenes(root,version)
+            return {'version':version,'scenes':self.scene_cache[key]}
 
     def validate_run(self,raw):
         if not isinstance(raw,dict):raise ValueError('配置应为JSON对象')
@@ -548,7 +554,7 @@ class Generator:
                 if config[key] is enabled:flags.append(flag)
             return self._schedule_occ3d('preview',source_id,scene_root,config,sum(available[name] for name in scenes),flags)
 
-    def _occ3d_preview_manifest(self,output):
+    def _occ3d_preview_manifest(self,output,source_id=None):
         try:
             path=output/'manifest.json'
             if path.resolve()!=path or not path.is_file():raise ValueError('Missing preview manifest')
@@ -561,8 +567,10 @@ class Generator:
         dataset_root=manifest.get('dataset_root')
         dataset_id=manifest.get('dataset_id','nuscenes')
         roots=getattr(self,'dataset_roots',{'nuscenes':self.dataset_dir})
-        expected=roots.get(dataset_id) if isinstance(dataset_id,str) else None
-        if expected is None or not isinstance(dataset_root,str) or Path(dataset_root)!=expected:
+        if source_id is None:source_id=dataset_id
+        expected=roots.get(source_id) if isinstance(source_id,str) else None
+        if (expected is None or source_id.partition(':')[0]!=dataset_id or
+                not isinstance(dataset_root,str) or Path(dataset_root)!=expected):
             raise ValueError('Occ3D 预览数据路径必须与生成器配置一致 / Occ3D preview dataset path must match the generator')
         return manifest
 
@@ -576,20 +584,23 @@ class Generator:
                 raise ValueError('请选择已完成的 Occ3D 预览 / Select a completed Occ3D preview')
             output=self._saved_output(source)
             self._occ3d_result(source,output)
-            manifest=self._occ3d_preview_manifest(output)
+            manifest=self._occ3d_preview_manifest(output,source['config'].get('dataset_id'))
             return self._schedule_occ3d('export',source_id,output,source['config'],len(manifest['frames']))
 
     def _schedule_occ3d(self,stage,source_id,source_path,config,estimate,flags=()):
         identifier=datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'_'+secrets.token_hex(2)
         directory=self.output_root/identifier
-        output=directory/'output' if stage=='preview' else self.occ3d_dataset_root/identifier
+        output=directory/'output' if stage in ('preview','package') else self.occ3d_dataset_root/identifier
+        package_file=output/'package.zip'
         if output.resolve()!=output or output.exists():
             raise ValueError('任务输出目录无效 / Invalid job output directory')
         directory.mkdir()
-        command=[sys.executable,'-u','-m',OCC3D_MODULE,stage,'--input-dir',str(source_path),'--output-dir',str(output),*flags]
+        command=[sys.executable,'-u','-m',OCC3D_MODULE,stage,'--input-dir',str(source_path),
+                 '--output-dir',str(package_file if stage=='package' else output),*flags]
+        unit='frames'
         run={'id':identifier,'kind':'occ3d_'+stage,'source_run_id':source_id,'directory':str(directory),
              'output_dir':str(output),'created_at':utcnow(),'status':'starting','scenes':config['scenes'],
-             'config':config,'command':shlex.join(command),'progress':{'current':0,'total':estimate,'unit':'frames'},
+             'config':config,'command':shlex.join(command),'progress':{'current':0,'total':estimate,'unit':unit},
              'estimated_frames':estimate,'result_url':None,'exit_code':None}
         return self._schedule(run,command)
 
@@ -607,6 +618,7 @@ class Generator:
             'bev_dataset':r'^BEV_DATASET_FRAME(?:\s|$)',
             'occ3d_preview':r'^OCC3D_FRAME(?:\s|$)',
             'occ3d_export':r'^OCC3D_FRAME(?:\s|$)',
+            'occ3d_package':r'^OCC3D_PACK_FRAME(?:\s|$)',
         }.get(kind,r'^CAM_[A-Z_]+: (?:six-class|configured).*instances=')
         try:
             env=dict(os.environ,PYTHONUNBUFFERED='1')
@@ -628,7 +640,7 @@ class Generator:
                     try:
                         output=self._saved_output(run,export=kind=='occ3d_export')
                         result=self._occ3d_result(run,output)
-                        if kind=='occ3d_preview':self._occ3d_preview_manifest(output)
+                        if kind=='occ3d_preview':self._occ3d_preview_manifest(output,run['config'].get('dataset_id'))
                     except (ValueError,OSError,RuntimeError) as error:
                         final_status='failed'
                         run['error']=str(error)
@@ -669,7 +681,7 @@ class Generator:
         run=self.runs[identifier]
         kind=run.get('kind')
         if kind in OCC3D_RESULTS:
-            if run['status']!='completed' or kind=='occ3d_export' and relative!=OCC3D_RESULTS[kind]:
+            if run['status']!='completed' or kind in ('occ3d_export','occ3d_package') and relative!=OCC3D_RESULTS[kind]:
                 raise FileNotFoundError('结果文件不存在')
             try:base=self._saved_output(run,export=kind=='occ3d_export')
             except ValueError as error:raise FileNotFoundError('结果目录不存在') from error
@@ -692,10 +704,12 @@ def handler_class(generator, *, page=None, occ3d_only=False):
             path=unquote(urlsplit(self.path).path)
             try:
                 if path=='/api/config':return self.json({**generator.bootstrap,'token':generator.token,'runs':generator.list_runs()})
+                if occ3d_only and path=='/api/occ3d-exports':
+                    return self.json(generator.occ3d_exports())
                 if path=='/api/scenes':
                     version=parse_qs(urlsplit(self.path).query).get('version',[generator.bootstrap.get('version','v1.0-mini')])[0]
                     if occ3d_only:
-                        dataset_id=parse_qs(urlsplit(self.path).query).get('dataset_id',['nuscenes'])[0]
+                        dataset_id=parse_qs(urlsplit(self.path).query).get('dataset_id',[generator.bootstrap.get('dataset_id','nuscenes')])[0]
                         return self.json(generator.scenes_for(version, dataset_id=dataset_id))
                     return self.json(generator.scenes_for(version))
                 if path=='/api/state':return self.json({'runs':generator.list_runs()})
@@ -719,6 +733,19 @@ def handler_class(generator, *, page=None, occ3d_only=False):
                     target=generator.result_path(identifier,relative)
                     refresh_preview=relative=='index.html' and generator.runs[identifier].get('kind')=='occ3d_preview'
                 else:raise FileNotFoundError('未找到页面')
+                if target.suffix.lower()=='.zip':
+                    content=mimetypes.guess_type(target.name)[0] or 'application/zip'
+                    self.send_response(200)
+                    self.send_header('Content-Type',content)
+                    self.send_header('Content-Disposition',f'attachment; filename="{target.name}"')
+                    self.send_header('Content-Length',str(target.stat().st_size))
+                    self.end_headers()
+                    try:
+                        with target.open('rb') as stream:
+                            shutil.copyfileobj(stream,self.wfile,length=1024*1024)
+                    except (BrokenPipeError,ConnectionResetError):
+                        return
+                    return
                 body=target.read_bytes()
                 if refresh_preview:
                     from tasks.nuscenes_sam3.python.occ3d_preview_html import refresh_saved_viewer
@@ -736,7 +763,7 @@ def handler_class(generator, *, page=None, occ3d_only=False):
                 length=int(self.headers.get('Content-Length','0'))
                 if length<0 or length>200000:raise ValueError('配置过大')
                 raw=json.loads(self.rfile.read(length) or b'{}');path=urlsplit(self.path).path
-                if occ3d_only and path not in ('/api/start','/api/export-occ3d-dataset') and not re.fullmatch(r'/api/runs/([A-Za-z0-9_-]+)/stop',path):
+                if occ3d_only and path not in ('/api/start','/api/export-occ3d-dataset','/api/package-occ3d-dataset') and not re.fullmatch(r'/api/runs/([A-Za-z0-9_-]+)/stop',path):
                     return self.json({'error':'未找到接口'},404)
                 if path=='/api/classes':return self.json(generator.save_classes(raw))
                 if path=='/api/preview':return self.json(generator.preview(raw))
@@ -744,6 +771,7 @@ def handler_class(generator, *, page=None, occ3d_only=False):
                 if path=='/api/export-bev-dataset':return self.json(generator.export_dataset(raw),201)
                 if path=='/api/preview-occ3d':return self.json(generator.preview_occ3d(raw),201)
                 if path=='/api/export-occ3d-dataset':return self.json(generator.export_occ3d(raw),201)
+                if path=='/api/package-occ3d-dataset':return self.json(generator.package_occ3d(raw),201)
                 match=re.fullmatch(r'/api/runs/([A-Za-z0-9_-]+)/stop',path)
                 if match:return self.json(generator.stop(match.group(1)))
                 self.json({'error':'未找到接口'},404)
