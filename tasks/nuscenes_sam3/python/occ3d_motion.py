@@ -1,4 +1,4 @@
-"""Offline scene-coordinate KF/CTRV-EKF and Rauch–Tung–Striebel smoothing.
+"""Offline scene-coordinate KF, CTRV/bicycle EKF and Rauch–Tung–Striebel smoothing.
 
 The input is already associated. No smoothed or interpolated state is fed back
 into point ownership, rigid templates, visibility or occupied labels.
@@ -11,21 +11,37 @@ from math import atan2, cos, pi, sin
 import numpy as np
 
 from tasks.nuscenes_sam3.python.object_pointclouds import _BICYCLES, _VEHICLES
+from tasks.nuscenes_sam3.python.occ3d_kinematics import wheelbase
 from tasks.nuscenes_sam3.python.object_tracking import MAX_GAP_SECONDS
+from tasks.nuscenes_sam3.python.occ3d_anchor import SIGNS, align_visible_faces, box_corners, refine_aligned_center
 
 
 TURN_CLASSES = _VEHICLES | _BICYCLES | {'rider'}
 MIN_DIRECTION_SPEED = .2  # m/s; movement direction is undefined at rest
-SIGNS = np.array([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
-                  [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]])
 
 
 def _angle(value):
     return (value + pi) % (2 * pi) - pi
 
 
-def _transition(state, dt, turn):
+def _transition(state, dt, turn, wheelbase_m=None):
     """Return predicted state, analytic Jacobian and discrete process covariance."""
+    if wheelbase_m is not None:
+        # Rear-axle bicycle under constant steering: yaw rate = v tan(delta)/L.
+        # Reuse exact arc integration, differentiating through both v and delta.
+        arc = state.copy()
+        steer = np.clip(state[5], -.65, .65)
+        curvature = np.tan(steer) / wheelbase_m
+        arc[5] = state[3] * curvature
+        result, f, q = _transition(arc, dt, True)
+        result[5] = steer
+        f[:5, 3] += f[:5, 5] * curvature
+        f[:5, 5] *= state[3] / (wheelbase_m * cos(steer)**2)
+        if abs(state[5]) > .65:
+            f[:, 5] = 0.
+        q[4:, 4:] = 0.
+        q[5, 5] = .20**2 * dt
+        return result, f, q
     result = state.copy()
     f = np.eye(len(state))
     g = np.zeros((len(state), 2))
@@ -85,7 +101,7 @@ def _update(state, cov, box, turn):
     return state, a @ cov @ a.T + gain @ r @ gain.T
 
 
-def _filter(times, boxes, turn):
+def _filter(times, boxes, turn, wheelbase_m=None):
     """First and last entries are observed; interior None entries are prediction-only."""
     start = np.array(boxes[0]['center_scene'], dtype=float)
     sigma = .30 if boxes[0].get('source') == 'sam3_lidar' else .18
@@ -109,7 +125,7 @@ def _filter(times, boxes, turn):
     forward = [(state, cov)]
     predictions = []
     for dt, box in zip(np.diff(times), boxes[1:], strict=True):
-        state, f, q = _transition(state, dt, turn)
+        state, f, q = _transition(state, dt, turn, wheelbase_m)
         cov = f @ cov @ f.T + q
         predictions.append((state, cov, f))
         if box is not None:
@@ -154,16 +170,21 @@ def _track_size(boxes):
     return result, bool(rigid)
 
 
-def _segment(records, indices, observations, name, tid, segment):
+def _segment(records, indices, observations, name, tid, segment, model=None):
     frames = records[indices[0]:indices[-1] + 1]
     boxes = [observations.get(i) for i in range(indices[0], indices[-1] + 1)]
-    turn = name in TURN_CLASSES
+    turn = name in TURN_CLASSES if model is None else model == 'bicycle'
+    length = wheelbase(name) if model == 'bicycle' else None
+    label = 'bicycle_ekf_rts' if length else ('ctrv_ekf_rts' if turn else 'cv_kf_rts')
     times = [(frame['timestamp_us'] - frames[0]['timestamp_us']) / 1e6 for frame in frames]
-    forward, smooth = _filter(times, boxes, turn)
-    size, oriented = _track_size([observations[i] for i in indices])
+    forward, smooth = _filter(times, boxes, turn, length)
+    measured = [observations[i] for i in indices]
+    size, oriented = _track_size(measured)
+    anchor_only = not oriented and all(b.get('box_yaw_rad') is not None for b in measured)
     known_speed = len(indices) > 1
     valid_rate = len(indices) >= 3
     path = []
+    last_yaw = 0.
     for frame, box, (filtered, _), (x, p) in zip(frames, boxes, forward, smooth, strict=True):
         velocity = x[3] * np.array([cos(x[4]), sin(x[4])]) if turn else x[3:5]
         speed = float(np.linalg.norm(velocity))
@@ -171,29 +192,51 @@ def _segment(records, indices, observations, name, tid, segment):
         course = atan2(velocity[1], velocity[0]) if moving else None
         # A motion heading alone does not establish body orientation (e.g. reversing).
         body = float(x[4]) if turn and oriented else None
-        raw_yaw = box.get('yaw_rad') if box else None
-        yaw = body if body is not None else (raw_yaw or 0.)
-        rotation = np.array([[cos(yaw), -sin(yaw), 0.], [sin(yaw), cos(yaw), 0.], [0., 0., 1.]])
-        corners = x[:3] + (SIGNS * (.5 * np.array(size))) @ rotation.T
+        # RTS velocity gives the local path tangent, not a body measurement.
+        # Below MIN_DIRECTION_SPEED keep the fitted axis, carrying it across gaps.
+        anchor_yaw = box.get('box_yaw_rad') if box else None
+        center = x[:3]
+        if anchor_yaw is not None and box.get('yaw_rad') is None:
+            yaw = course if moving else anchor_yaw
+            if moving and box.get('source') == 'sam3_lidar' and 'owner' in frame and 'xyz' in frame:
+                rows = np.flatnonzero(frame['owner'] == tid)
+                points = frame['xyz'][rows]
+                center = refine_aligned_center(points, center, size, yaw)
+                scans = frame.get('lidar_scans_scene')
+                if name == 'car' and scans and len(rows) >= 12:
+                    stops, origins = zip(*scans)
+                    sensors = np.asarray(origins)[np.searchsorted(stops, rows, side='right')]
+                    center = align_visible_faces(points, sensors, center, size, yaw)
+        elif box is None and anchor_only:
+            yaw = course if moving else last_yaw
+        else:
+            yaw = body if body is not None else ((box.get('yaw_rad') if box else None) or 0.)
+        last_yaw = yaw
+        corners = box_corners(center, size, yaw)
+        rate = None
+        if turn and moving and valid_rate:
+            rate = float(x[3] * np.tan(np.clip(x[5], -.65, .65)) / length if length else x[5])
         state = {
             'track_id': tid, 'class_name': name, 'segment': segment, 'observed': box is not None,
-            'model': 'ctrv_ekf_rts' if turn else 'cv_kf_rts', 'source': box.get('source') if box else None,
+            'model': label, 'source': box.get('source') if box else None,
             'raw_center_scene': list(box['center_scene']) if box else None,
             'raw_size_lwh_m': _size(box).tolist() if box else None,
-            'filtered_center_scene': filtered[:3].tolist(), 'center_scene': x[:3].tolist(),
+            'filtered_center_scene': filtered[:3].tolist(), 'rts_center_scene': x[:3].tolist(),
+            'center_scene': center.tolist(),
             'position_std_m': np.sqrt(np.maximum(0, np.diag(p)[:3])).tolist(),
             'velocity_xy_scene_m_s': velocity.tolist() if known_speed else None,
             'speed_m_s': speed if known_speed else None, 'motion_yaw_rad': course, 'body_yaw_rad': body,
-            'yaw_rate_rad_s': float(x[5]) if turn and moving and valid_rate else None,
+            'yaw_rate_rad_s': rate,
             'size_lwh_m': size, 'box_yaw_rad': yaw, 'corners_scene': corners.tolist(),
         }
         frame['motion_states'].append(state)
-        path.append({'lidar_timestamp_us': frame['timestamp_us'], 'center_scene': state['center_scene'],
+        # Per-frame box corrections must not introduce jitter into the RTS path.
+        path.append({'lidar_timestamp_us': frame['timestamp_us'], 'center_scene': state['rts_center_scene'],
                      'observed': state['observed'], 'segment': segment})
     return path
 
 
-def smooth_tracks(records, tracks):
+def smooth_tracks(records, tracks, profiles=None):
     """Annotate complete scene records before selecting output frames; never join separate IDs."""
     by_id = defaultdict(dict)
     for i, record in enumerate(records):
@@ -206,6 +249,9 @@ def smooth_tracks(records, tracks):
     for track in tracks:
         tid = track['track_id']
         observations = by_id[tid]
+        name = track['detector_class_name']
+        key = track.get('tracking_class', name)
+        model = (profiles or {}).get(key, {}).get('model')
         path = track['rts_observations'] = []
         indices = list(observations)
         start = 0
@@ -218,6 +264,6 @@ def smooth_tracks(records, tracks):
                     for k in range(indices[end - 1], indices[end])
                 ):
                     continue
-            path.extend(_segment(records, indices[start:end], observations, track['detector_class_name'], tid, segment))
+            path.extend(_segment(records, indices[start:end], observations, name, tid, segment, model))
             start = end
             segment += 1

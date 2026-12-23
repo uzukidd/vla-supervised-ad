@@ -6,7 +6,7 @@ function occ3dVoxelClass(volume, index, mask) {
   const camera = volume.mask_camera[index] !== 0;
   const lidar = volume.mask_lidar[index] !== 0;
   const observed = (mask !== 'lidar' && camera) || (mask !== 'camera' && lidar);
-  if (observed && label <= 17) return label;
+  if (observed && label <= 17) return label === 17 ? label : (volume.source_semantics?.[index] || label);
   // Legacy previews only identify occupied cells observed by at least one sensor.
   const occupied = volume.occupied_mask ? volume.occupied_mask[index] !== 0 : (camera || lidar) && label < 17;
   return occupied ? OCC3D_UNKNOWN : OCC3D_BLANK;
@@ -15,7 +15,7 @@ function occ3dVoxelClass(volume, index, mask) {
 function occ3dOccupiedSemantic(volume, index) {
   const id = volume.occupied_semantics?.[index] ?? volume.semantics[index];
   if (!volume.occupied_semantics && !volume.mask_camera[index] && !volume.mask_lidar[index]) return null;
-  return id < 17 ? id : null;
+  return id < 17 ? (volume.source_semantics?.[index] || id) : null;
 }
 
 function drawMotionMarkers(ctx, markers, width, height) {
@@ -82,7 +82,7 @@ function drawMotionMarkers(ctx, markers, width, height) {
   }
 }
 
-function createOcc3DView(canvas, shape, lower, resolution, colors, motionLayer) {
+function createOcc3DView(canvas, shape, lower, resolution, colors, motionLayer, lidarColors = null) {
   const [nx, ny, nz] = shape;
   const voxelCount = nx * ny * nz;
   const free = 17;
@@ -239,13 +239,13 @@ function createOcc3DView(canvas, shape, lower, resolution, colors, motionLayer) 
     };
   }
 
-  function buildGeometry(volume, mask, showUnknown, classBits, percent) {
+  function buildGeometry(volume, mask, showUnknown, enabledClasses, percent) {
     function isEnabled(label, index) {
       if (label === unknown) {
         const semantic = occ3dOccupiedSemantic(volume, index);
-        return showUnknown && (semantic === null || (classBits & (1 << semantic)));
+        return showUnknown && (semantic === null || enabledClasses.has(semantic));
       }
-      return (classBits & (1 << label)) !== 0;
+      return enabledClasses.has(label);
     }
     const totals = [0, 0];
     const enabledTotals = [0, 0];
@@ -340,15 +340,12 @@ function createOcc3DView(canvas, shape, lower, resolution, colors, motionLayer) 
       draw();
       return { ...zeroCounts };
     }
-    let classBits = 0;
-    for (let id = 0; id < free; id++) {
-      if (enabledClasses.has(id)) classBits |= (1 << id);
-    }
+    const classKey = [...enabledClasses].join(',');
     if (!selection || selection.volume !== volume || selection.mask !== mask
         || selection.showUnknown !== showUnknown || selection.percent !== percent
-        || selection.classBits !== classBits) {
-      packed = buildGeometry(volume, mask, showUnknown, classBits, percent);
-      selection = { volume, mask, showUnknown, classBits, percent };
+        || selection.classKey !== classKey) {
+      packed = buildGeometry(volume, mask, showUnknown, enabledClasses, percent);
+      selection = { volume, mask, showUnknown, classKey, percent };
       upload();
     }
     draw();
@@ -477,7 +474,7 @@ function createOcc3DView(canvas, shape, lower, resolution, colors, motionLayer) 
             xyz[j * 4 + axis] = (points[i + axis] - lower[axis]) / resolution - half[axis];
           }
           const id = classes?.[j];
-          const rgb = classes ? colors[id < free ? id : 0] : [89, 242, 255];
+          const rgb = classes ? (lidarColors ? (lidarColors[id] ?? colors[0]) : colors[id < free ? id : 0]) : [89, 242, 255];
           rgba.set(rgb, j * stride + 12);
           rgba[j * stride + 15] = 255;
         }

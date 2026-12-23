@@ -80,26 +80,64 @@ class Occ3DDiscoveryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 generator.start({'scenes': ['scene_0002'], 'vla_side_projection': 'false'})
 
+    def test_occ3d_defaults_match_official_semantic_categories(self):
+        from tasks.nuscenes_sam3.python.semantic_schema import categories_from_txt
+        from tasks.nuscenes_sam3.python.occ3d_generator import CLASSES
+
+        categories = categories_from_txt(TASK / 'config/occ3d_classes.txt')
+        self.assertEqual([row.name for row in categories], list(CLASSES[:-1]))
+        self.assertNotIn('free', {row.name for row in categories})
+        self.assertIn('bicycle', {row.name for row in categories})
+        self.assertIn('motorcycle', {row.name for row in categories})
+        self.assertNotIn('bike', {row.name for row in categories})
+        self.assertNotIn('vehicle', {row.name for row in categories})
+
     def test_vla_video_tracking_job_config_and_validation(self):
         from tasks.nuscenes_sam3.python.occ3d_vla_pipeline import _parser
 
         self.vla(self.datasets / 'raw')
         generator = self.generator()
         self.assertFalse(generator.bootstrap['defaults']['sam3_tracking'])
-        request = dict(scenes=['scene_0002'], sam3_tracking=True, sam3_track_classes='pedestrian, vehicle')
+        request = dict(scenes=['scene_0002'], sam3_tracking=True, sam3_track_classes='pedestrian, car')
         with patch.object(generator, '_schedule', side_effect=lambda run, cmd: (run, cmd)):
             run, cmd = generator.start(request)
             args = _parser().parse_args(cmd[4:])
             self.assertTrue(args.sam3_tracking)
-            self.assertEqual(args.sam3_track_classes, 'pedestrian,vehicle')
+            self.assertEqual(args.sam3_track_classes, 'pedestrian,car')
             self.assertEqual(run['config']['sam3_track_classes'], args.sam3_track_classes)
-            self.assertFalse(args.sam3_reuse_prompts)
-            _, reuse = generator.start({**request, 'sam3_reuse_prompts': True})
-            self.assertTrue(_parser().parse_args(reuse[4:]).sam3_reuse_prompts)
-            for bad in ({'sam3_tracking':'true'}, {'device':'cpu'}, {'sam3_track_classes':'road'},
-                        {'sam3_reuse_prompts': 'true'}, {'sam3_tracking': False, 'sam3_reuse_prompts': True}):
+            self.assertEqual(args.sam3_track_profiles['car']['model'], 'bicycle')
+            self.assertEqual(args.sam3_track_profiles['pedestrian']['model'], 'single_integrator')
+            override = {'car': {'max_distance_m': 12.5, 'model': 'single_integrator'}}
+            run, cmd = generator.start(dict(request, sam3_track_profiles=override))
+            profiles = _parser().parse_args(cmd[4:]).sam3_track_profiles
+            self.assertEqual(profiles, run['config']['sam3_track_profiles'])
+            self.assertEqual(profiles['car'], override['car'])
+            for bad in (None, [], {'truck': override['car']}, {'car': dict(override['car'], model='unknown')},
+                        {'car': dict(override['car'], max_distance_m=-1)}):
+                with self.assertRaises(ValueError):
+                    generator.start(dict(request, sam3_track_profiles=bad))
+            _, road_cmd = generator.start(dict(request, sam3_track_classes='driveable_surface'))
+            self.assertEqual(_parser().parse_args(road_cmd[4:]).sam3_track_classes, 'driveable_surface')
+            for bad in ({'sam3_tracking':'true'}, {'device':'cpu'}, {'sam3_track_classes':'missing_class'}):
                 with self.assertRaises(ValueError):
                     generator.start({**request, **bad})
+
+    def test_custom_ui_classes_replace_defaults_for_image_and_video(self):
+        from tasks.nuscenes_sam3.python.semantic_schema import categories_from_txt
+        from tasks.nuscenes_sam3.python.occ3d_sam3_video import selected_tracking_categories, tracking_classes
+        self.vla(self.datasets / 'raw')
+        generator = self.generator()
+        custom = [dict(generator.bootstrap['classes'][0], name='bike', prompts='bicycle | motorcycle')]
+        request = dict(scenes=['scene_0002'], classes=custom, sam3_tracking=True, sam3_track_classes='bike')
+        with patch.object(generator, '_schedule', side_effect=lambda run, cmd: cmd):
+            command = generator.start(request)
+            categories = categories_from_txt(Path(command[command.index('--classes-file') + 1]))
+            self.assertEqual([c.name for c in categories], ['bike'])
+            selected = tracking_classes(command[command.index('--sam3-track-classes') + 1], {1: 'bike'})
+            self.assertEqual(list(selected_tracking_categories(categories, selected)[0].prompts), ['bicycle', 'motorcycle'])
+            for removed in ('pedestrian', 'bicycle', 'motorcycle', 'car'):
+                with self.assertRaises(ValueError):
+                    generator.start(dict(request, sam3_track_classes=removed))
 
     def test_nuscenes_video_tracking_with_and_without_detector(self):
         from tasks.nuscenes_sam3.python.occ3d_pipeline import _parser
@@ -112,23 +150,25 @@ class Occ3DDiscoveryTests(unittest.TestCase):
         for channel in (*CAMERAS, 'LIDAR_TOP'):
             (root / 'samples' / channel).mkdir(parents=True)
         generator = self.generator()
-        self.assertIn('vehicle', generator.bootstrap['sam3_dynamic_classes'])
-        self.assertNotIn('road', generator.bootstrap['sam3_dynamic_classes'])
+        self.assertTrue(generator.bootstrap['sam3_semantic_tracking'])
         scenes = [{'name': 'scene-0061', 'frames': 3, 'available': True}]
         with patch.object(generator, 'scenes_for', return_value={'scenes': scenes}), \
                 patch.object(generator, '_schedule', side_effect=lambda run, cmd: cmd):
             for version in ('v1.0-mini', 'v1.0-trainval'):
                 request = dict(scenes=['scene-0061'], version=version, sam3_tracking=True,
-                               sam3_track_classes='pedestrian, vehicle', motion_smoothing=True)
+                               sam3_track_classes='pedestrian, car', motion_smoothing=True)
                 for disabled in (False, True):
-                    command = generator.start(dict(request, disable_bevfusion=disabled, sam3_reuse_prompts=True))
-                    self.assertIn('--sam3-reuse-prompts', command)
+                    command = generator.start(dict(request, disable_bevfusion=disabled))
+                    self.assertIn('--sam3-tracking', command)
                     self.assertEqual(command[3], 'tasks.nuscenes_sam3.python.occ3d_pipeline')
                     args = _parser().parse_args(command[4:])
                     self.assertTrue(args.sam3_tracking and args.motion_smoothing)
-                    self.assertEqual(args.sam3_track_classes, 'pedestrian,vehicle')
+                    self.assertEqual(args.sam3_track_classes, 'pedestrian,car')
                     self.assertEqual(args.disable_bevfusion, disabled)
-                for bad in ({'device': 'cpu'}, {'sam3_track_classes': 'road'}, {'sam3_track_classes': ''}):
+                    self.assertEqual(args.sam3_track_profiles['car'], generator.bootstrap['tracking_defaults']['car'])
+                mixed = generator.start(dict(request, sam3_track_classes='driveable_surface, car'))
+                self.assertEqual(_parser().parse_args(mixed[4:]).sam3_track_classes, 'driveable_surface,car')
+                for bad in ({'device': 'cpu'}, {'sam3_track_classes': 'missing_class'}, {'sam3_track_classes': ''}):
                     with self.assertRaises(ValueError):
                         generator.start({**request, **bad})
 

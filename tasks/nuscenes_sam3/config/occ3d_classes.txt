@@ -1,13 +1,19 @@
 # SAM3 prompts for the standalone Occ3D generator.
-sidewalk = sidewalk | pedestrian pavement
-road = road | paved street
-other_flat = flat paved area | parking lot pavement
-terrain = grassy ground | bare soil
-vegetation = tree | bush | shrub
-manmade = building | fence | wall | pole
+# Semantic categories follow the Occ3D taxonomy; "free" is the empty occupancy state, not a SAM3 class.
+others = other object | miscellaneous object
 barrier = road barrier | concrete traffic barrier
+bicycle = bicycle
+bus = bus
+car = car
+construction_vehicle = construction vehicle
+motorcycle = motorcycle
+pedestrian = pedestrian | person on foot
 traffic_cone = traffic cone
-pedestrian = person on foot | pedestrian
-vehicle = car | truck | bus | trailer | construction vehicle
-bike = bicycle | motorcycle
-rider = person riding a bicycle | person riding a motorcycle
+trailer = trailer
+truck = truck
+driveable_surface = drivable road surface | paved road
+other_flat = other flat surface | parking lot pavement
+sidewalk = sidewalk | pedestrian pavement
+terrain = terrain | natural ground
+manmade = building | fence | wall | pole
+vegetation = vegetation | tree | bush | shrub

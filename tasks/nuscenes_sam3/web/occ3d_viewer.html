@@ -340,10 +340,17 @@ function openPreview(data) {
     '#c6a0ef', '#f382a5', '#f9ee95', '#8d91f1', '#55cde4', '#8e749f',
     '#827c9b', '#ce9bb5', '#8c9b58', '#9ca89d', '#55bc85', '#1a514a',
   ];
-  const colors = [...(data.colors ?? defaultColors), '#263345'];
+  // Extra legend entries use viewer-only IDs. The Occ3D archive stays at 0..17.
+  const nativeIds = data.native_ids ?? [];
+  const sourceClasses = data.source_classes ?? {};
+  const nativeMap = new Map(nativeIds.map((cid, i) => [cid, blank + 1 + i]));
+  const occupiedIds = [...classes.slice(0, free).keys(), ...nativeMap.values()];
+  const colors = [...(data.colors ?? defaultColors), '#263345', '#70869e', ...nativeIds.map(id => sourceClasses[id].color)];
+  const lidarColors = data.source_classes && Object.fromEntries(Object.entries(sourceClasses).map(
+    ([cid, row]) => [cid, [1, 3, 5].map(i => parseInt(row.color.slice(i, i + 2), 16))]));
   const rgb = colors.map(color => [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16)));
   const emptyColor = [13, 20, 29];
-  const unknownColors = [...rgb, [112, 134, 158]];
+  const unknownColors = rgb;
   let dimmedColors;
   function updateUnknownOpacity() {
     const percent = unknownOpacity.valueAsNumber;
@@ -354,13 +361,13 @@ function openPreview(data) {
     ));
     orbitView?.setUnknownOpacity(alpha);
   }
-  const names = [...classes, 'Unknown'];
+  const names = [...classes, 'Unknown', 'Blank', ...nativeIds.map(id => sourceClasses[id].name)];
   const maskNames = { union: 'Camera ∪ LiDAR', camera: 'Camera', lidar: 'LiDAR' };
   const cameraOrder = ['CAM_FRONT_LEFT', 'CAM_FRONT', 'CAM_FRONT_RIGHT', 'CAM_BACK_LEFT', 'CAM_BACK', 'CAM_BACK_RIGHT'];
   const scenes = new Map();
   const cache = new Map();
   const legend = [];
-  const enabledClasses = new Set(classes.slice(0, free).keys());
+  const enabledClasses = new Set(occupiedIds);
   const allClasses = $('all-classes');
   const lidarToggle = $('show-lidar-points');
   const lidarStatus = $('lidar-layer-status');
@@ -386,7 +393,7 @@ function openPreview(data) {
   $('grid-meta').textContent = `${nx} × ${ny} × ${nz} · ${formatMeters.format(resolution)} m`;
   $('slice-dimensions').textContent = `${formatMeters.format(nx * resolution)} m X × ${formatMeters.format(ny * resolution)} m Y`;
 
-  for (const id of [unknown, free, ...classes.slice(0, free).keys()]) {
+  for (const id of [unknown, free, ...occupiedIds]) {
     const row = document.createElement('li');
     const swatch = document.createElement('span');
     const name = document.createElement('span');
@@ -397,7 +404,8 @@ function openPreview(data) {
     name.className = 'name';
     name.textContent = id === unknown ? names[id] : `${names[id].replaceAll('_', ' ')} · ${id}`;
     tally.className = 'mono';
-    if (id < free) {
+    if (id > blank) name.textContent = `${names[id]} · SAM 3`;
+    if (id !== free && id !== unknown) {
       const label = document.createElement('label');
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
@@ -437,8 +445,8 @@ function openPreview(data) {
   const colorClass = occ3dVoxelClass;
 
   function updateAllClasses() {
-    allClasses.checked = enabledClasses.size === free;
-    allClasses.indeterminate = enabledClasses.size > 0 && enabledClasses.size < free;
+    allClasses.checked = enabledClasses.size === occupiedIds.length;
+    allClasses.indeterminate = enabledClasses.size > 0 && enabledClasses.size < occupiedIds.length;
   }
 
   function clearLidarRequest() {
@@ -535,7 +543,7 @@ function openPreview(data) {
   function setView(mode) {
     if (mode === 'orbit' && !orbitView) {
       try {
-        orbitView = createOcc3DView(orbitCanvas, [nx, ny, nz], lower, resolution, rgb, $('motion-layer'));
+        orbitView = createOcc3DView(orbitCanvas, [nx, ny, nz], lower, resolution, rgb, $('motion-layer'), lidarColors);
         if (!orbitView) throw new Error('WebGL instancing unavailable');
         updateUnknownOpacity();
       } catch (error) {
@@ -666,7 +674,7 @@ function openPreview(data) {
     renderVoxels();
     renderObjectOverlays();
     const volume = displayedVolume();
-    counts = new Uint32Array(blank + 1);
+    counts = new Uint32Array(names.length);
     for (let i = 0; i < voxelCount; i++) counts[colorClass(volume, i, maskSelect.value)]++;
     updateStats(null, voxelCount);
   }
@@ -679,7 +687,7 @@ function openPreview(data) {
     const z = Number(height.value);
     const mask = maskSelect.value;
     const pixels = image.data;
-    counts = new Uint32Array(blank + 1);
+    counts = new Uint32Array(names.length);
     let changed = 0;
     for (let row = 0; row < nx; row++) {
       const x = nx - 1 - row;
@@ -750,13 +758,14 @@ function openPreview(data) {
     const semantic = id === unknown ? occ3dOccupiedSemantic(volume, offset) : id;
     const hidden = id === unknown
       ? !showUnknown.checked || (semantic !== null && !enabledClasses.has(semantic))
-      : id === free || (id < free && !enabledClasses.has(id));
+      : id === free || (id !== blank && !enabledClasses.has(id));
     const center = [x, y, z].map((index, axis) => formatMeters.format(lower[axis] + (index + .5) * resolution));
     cursor.style.left = `${100 * (col + .5) / ny}%`;
     cursor.style.top = `${100 * (row + .5) / nx}%`;
     $('voxel-swatch').style.background = id === blank ? '#0d141d' : id === unknown
       ? `rgb(${dimmedColors[semantic ?? blank].join(',')})` : colors[id];
     $('voxel-name').textContent = id === blank ? 'Blank' : semantic === null ? names[unknown]
+      : semantic > blank ? `${names[semantic]} · SAM 3 (${nativeIds[semantic - blank - 1]})`
       : `${names[semantic].replaceAll('_', ' ')} · ID ${semantic}`;
     $('voxel-position').textContent = `[${x}, ${y}, ${z}] · (${center.join(', ')}) m center`;
     let state = 'Occupied';
@@ -886,6 +895,19 @@ function openPreview(data) {
         volume = decodeVolume(request.payload);
         if (request.payload.before != null) volume.before = decodeVolume(request.payload.before);
         if (request.payload.current != null) volume.current = decodeCurrentVolume(request.payload.current);
+        if (request.payload.source_cells) {
+          const bytes = Uint8Array.from(atob(request.payload.source_cells), c => c.charCodeAt(0));
+          const view = new DataView(bytes.buffer);
+          const native = new Uint16Array(voxelCount);
+          for (let pos = 0; pos < bytes.length; pos += 5) {
+            const cell = view.getUint32(pos, true), id = nativeMap.get(bytes[pos + 4]);
+            if (cell >= voxelCount || !id) throw new Error('Invalid SAM 3 source label');
+            native[cell] = id;
+          }
+          for (const layer of [volume, volume.before, volume.current]) {
+            if (layer) layer.source_semantics = native;
+          }
+        }
       } catch (error) {
         fail(error.message);
         return;
@@ -1075,7 +1097,7 @@ function openPreview(data) {
   }
   allClasses.addEventListener('change', () => {
     enabledClasses.clear();
-    for (let id = 0; id < free; id++) {
+    for (const id of occupiedIds) {
       $(`class-visible-${id}`).checked = allClasses.checked;
       if (allClasses.checked) enabledClasses.add(id);
     }

@@ -18,7 +18,7 @@ from tasks.flat_ground.python.project_semantics import CAMERAS
 from tasks.nuscenes_sam3.python.occ3d_grid import LOWER, MAX_AXIS, MAX_VOXELS, RESOLUTION, UPPER, grid_config
 from tasks.nuscenes_sam3.python.occ3d_modules import MODULE_DEFAULTS, VLA_MIN_DEPTH, module_config, validate_min_depth
 from tasks.nuscenes_sam3.python.occ3d_package import EXPORT_FORMATS
-from tasks.nuscenes_sam3.python.object_pointclouds import _DYNAMIC_NAMES
+from tasks.nuscenes_sam3.python.occ3d_kinematics import TRACK_DEFAULTS, tracking_profiles
 from tasks.nuscenes_sam3.python.occ3d_sam3_video import DEFAULT_TRACK_CLASSES, tracking_classes
 from tasks.nuscenes_sam3.python.occ3d_vla_data import scene_index, scenes_for as vla_scenes
 
@@ -89,13 +89,15 @@ class Occ3DGenerator(Generator):
         self.bootstrap['dataset_id'] = default
         self.bootstrap['datasets'] = list(self.sources.values())
         self.bootstrap['generator_kind'] = 'occ3d'
-        self.bootstrap['sam3_dynamic_classes'] = sorted(_DYNAMIC_NAMES)
+        self.bootstrap['sam3_selected_prompts'] = True
+        self.bootstrap['sam3_semantic_tracking'] = True
+        self.bootstrap['tracking_defaults'] = TRACK_DEFAULTS
         self.bootstrap['defaults_grid'] = grid_config()
         self.bootstrap['grid_limits'] = {'axis': MAX_AXIS, 'voxels': MAX_VOXELS}
         self.bootstrap['occ3d_defaults'] = {**PROCESSING_DEFAULTS, **MODULE_DEFAULTS}
         self.bootstrap['defaults'] = {**BOX_DEFAULTS, **PROCESSING_DEFAULTS, **MODULE_DEFAULTS, 'device': 'cuda',
                                       'samples': 0, 'start_index': 0, 'vla_side_projection': False,
-                                      'sam3_tracking': False, 'sam3_reuse_prompts': False, 'sam3_track_classes': DEFAULT_TRACK_CLASSES,
+                                      'sam3_tracking': False, 'sam3_track_classes': DEFAULT_TRACK_CLASSES,
                                       'min_depth': VLA_MIN_DEPTH}
 
     def occ3d_exports(self):
@@ -187,16 +189,13 @@ class Occ3DGenerator(Generator):
             raise ValueError('SAM 3 跟踪必须为布尔值')
         if modules['motion_smoothing'] and modules['disable_bevfusion'] and not track:
             raise ValueError('KF/EKF + RTS 需要开启 BEVFusion 或 SAM 3 跟踪')
-        reuse = raw.get('sam3_reuse_prompts', False)
-        if type(reuse) is not bool or (reuse and not track):
-            raise ValueError('复用提示词需要勾选 SAM 3 跨帧跟踪')
         if track:
-            modules['sam3_reuse_prompts'] = reuse
             if config['device'] != 'cuda':
                 raise ValueError('SAM 3 跨帧跟踪需要 CUDA 设备')
             names = {i: row['name'] for i, row in enumerate(config['classes'], 1)}
-            selected = tracking_classes(raw.get('sam3_track_classes', DEFAULT_TRACK_CLASSES), names)
-            modules.update(sam3_tracking=True, sam3_track_classes=','.join(selected.values()))
+            video_classes = tracking_classes(raw.get('sam3_track_classes', DEFAULT_TRACK_CLASSES), names)
+            modules.update(sam3_tracking=True, sam3_track_classes=','.join(video_classes.values()))
+            modules['sam3_track_profiles'] = tracking_profiles(video_classes, raw.get('sam3_track_profiles', {}))
         side_projection = raw.get('vla_side_projection', False)
         if type(side_projection) is not bool:
             raise ValueError('前后 LiDAR 补投侧相机选项必须为布尔值')
@@ -236,7 +235,9 @@ class Occ3DGenerator(Generator):
                 command.append('--no-occlusion')
             for key, value in modules.items():
                 flag = '--' + key.replace('_', '-')
-                if type(value) is not bool:
+                if key == 'sam3_track_profiles':
+                    command.extend((flag, json.dumps(value, separators=(',', ':'))))
+                elif type(value) is not bool:
                     command.extend((flag, str(value)))
                 elif key == 'dynamic_densification' and not value:
                     command.append('--no-dynamic-densification')

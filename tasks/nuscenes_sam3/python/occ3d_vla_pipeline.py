@@ -10,7 +10,11 @@ from time import perf_counter
 
 from shared.python.runtime import ROOT, ensure_environment, save_json
 from tasks.nuscenes_sam3.python.occ3d_grid import VLA_GRID_FRAME, add_grid_args, grid_config
-from tasks.nuscenes_sam3.python.occ3d_sam3_video import add_tracking_args, run_video, tracking_classes, track_overlay
+from tasks.nuscenes_sam3.python.occ3d_sam3_video import (
+    add_tracking_args, run_video, tracking_classes, track_overlay,
+    selected_tracking_categories,
+)
+from tasks.nuscenes_sam3.python.occ3d_kinematics import tracking_profiles
 from tasks.nuscenes_sam3.python.occ3d_cross_camera import attach_video_tracks, merge_views, project_instances
 from tasks.nuscenes_sam3.python.occ3d_modules import VLA_MIN_DEPTH, add_module_args, module_config, validate_min_depth
 
@@ -142,7 +146,7 @@ def _run_sam3(args, selected, targets, categories, names, work):
                 token = _component(sample.token)
                 directory = work / token
                 directory.mkdir()
-                _segment_frame(scene, sample, segmenter, categories, names, directory, token in targets,
+                _segment_frame(scene, sample, segmenter, categories, names, directory, args.sam3_tracking or token in targets,
                                side_projection=args.vla_side_projection, min_depth=args.min_depth)
                 print(f'OCC3D_SAM3 {scene.name} {token}', flush=True)
     finally:
@@ -177,7 +181,7 @@ def _detect_frame(scene, sample, points, detector, names, scratch):
     return report
 
 
-def _scene_records(scene, detector, names, lookup, sam3, directory, *, video_classes=None,
+def _scene_records(scene, detector, names, lookup, sam3, directory, *, video_classes=None, profiles=None,
                    side_projection=False, min_depth=VLA_MIN_DEPTH, video_palette=None):
     import numpy as np
 
@@ -187,15 +191,15 @@ def _scene_records(scene, detector, names, lookup, sam3, directory, *, video_cla
 
     if detector is None:
         from tasks.nuscenes_sam3.python.occ3d_cross_camera import Sam3IdTracker
-        tracker = Sam3IdTracker() if video_classes else None
+        tracker = Sam3IdTracker(profiles) if video_classes else None
     else:
-        tracker = SceneTracker()
+        tracker = SceneTracker(profiles)
     filterer = ObjectPointClouds(names)
     records = []
     directory.mkdir()
     for index, sample in enumerate(scene.samples):
         token = occ._component(sample.token)
-        points, _, slices = scene.load_lidar(sample, with_slices=True)
+        points, origins, slices = scene.load_lidar(sample, with_slices=True)
         direct = np.load(sam3 / token / 'labels.npy', allow_pickle=False)
         if direct.shape != (len(points),) or direct.dtype != np.uint8:
             raise ValueError(f'SAM3 labels do not align with the VLA returns for {token}')
@@ -209,15 +213,24 @@ def _scene_records(scene, detector, names, lookup, sam3, directory, *, video_cla
         timestamp = sample.timestamp_ns // 1_000
         groups = []
         if video_classes:
+            def original_mask(camera):
+                from PIL import Image
+                with Image.open(sam3 / token / f'{CAMERA_CHANNELS[camera.name]}_class_ids.png') as im:
+                    return np.asarray(im)
+
             observations = project_instances(sample, points, slices, direct, sam3, video_classes,
                                              side_projection=side_projection, min_depth=min_depth,
-                                             semantic_names=names if video_palette is not None else None)
+                                             semantic_names=names, original_mask=original_mask)
             groups = merge_views(observations, xyz)
         tracking = occ._track_frame_points(xyz, direct, candidates, names, lookup,
                                            filterer, tracker, timestamp, index, video_groups=groups)
         if video_classes:
             attach_video_tracks(tracking, observations, groups, video_classes, sam3, sample)
             tracking['video_palette'] = video_palette
+            # Store exclusive end rows and calibrated origins, not an extra Nx3 array per frame.
+            tracking['lidar_scans_scene'] = [
+                (part.stop, occ._apply(origins[part.start], sample.ego_to_scene))
+                for part in slices.values() if part.start < part.stop]
         records.append({'token': token, 'timestamp_us': timestamp, 'sample': sample, 'xyz': xyz,
                         'ego_to_global': sample.ego_to_scene, 'scene_to_ego': np.linalg.inv(sample.ego_to_scene),
                         'surface_ids': [], **tracking})
@@ -240,13 +253,14 @@ def _preview_cameras(dataset, scene, record, names, lookup, sam3, out, refine, x
         camera_token = f'{token}_{channel}'
         image = Image.fromarray(scene.load_camera(camera))
         width, height = image.size
-        with Image.open(sam3 / token / f'{channel}_class_ids.png') as saved:
-            mask = np.asarray(saved)
+        if record.get('video_palette') is not None:
+            from tasks.nuscenes_sam3.python.occ3d_sam3_video import load_fused_mask
+            mask = load_fused_mask(sam3, sample, camera)
+        else:
+            with Image.open(sam3 / token / f'{channel}_class_ids.png') as saved:
+                mask = np.asarray(saved)
         if mask.shape != (height, width) or mask.dtype != np.uint8:
             raise ValueError(f'SAM3 mask does not align with rectified VLA camera {camera_token}')
-        if record.get('video_palette') is not None:
-            from tasks.nuscenes_sam3.python.occ3d_sam3_video import fused_camera_mask
-            mask = fused_camera_mask(mask, sam3, sample, camera, names)
         image.thumbnail((800, 450))
         path = Path('preview_images') / f'{camera_token}.jpg'
         overlay_path = path.with_name(f'{path.stem}_occ3d_overlay.jpg')
@@ -258,7 +272,8 @@ def _preview_cameras(dataset, scene, record, names, lookup, sam3, out, refine, x
         views.append({'channel': channel, 'src': path.as_posix(), 'overlay_src': overlay_path.as_posix(),
                       'points_src': occ._write_camera_points(
                           out, path, xyz_ego[source], point_labels[source], camera.camera_to_ego,
-                          camera.intrinsic, (width, height), image.size, min_depth=min_depth)})
+                          camera.intrinsic, (width, height), image.size, min_depth=min_depth,
+                          source_palette=record.get('video_palette'))})
         if record.get('video_classes'):
             linked = {(o['camera'], o['class_id'], o['local_id']): o['global_id'] for o in record['sam3_instances']}
             track_path = path.with_name(f'{path.stem}_tracks.jpg')
@@ -319,7 +334,7 @@ def _write_frame(dataset, scene, record, scene_cloud, templates, names, lookup, 
     xyz_ego = occ._apply(record['xyz'], record['scene_to_ego'])
     cameras, views, camera_metadata = _preview_cameras(
         dataset, scene, record, names, lookup, sam3, out, args.refine, raw_points[:, :3],
-        record['current_labels'], lidar_slices, side_projection=args.vla_side_projection, min_depth=args.min_depth)
+        record.get('point_semantics', record['current_labels']), lidar_slices, side_projection=args.vla_side_projection, min_depth=args.min_depth)
     lower, upper, resolution = (grid[key] for key in ('lower', 'upper', 'resolution'))
     voted_free = None if voted is None else voted.in_frame(grid, record['scene_to_ego'])
     semantics, occupied, voted_free = occ._voxelize_frame(
@@ -332,13 +347,14 @@ def _write_frame(dataset, scene, record, scene_cloud, templates, names, lookup, 
     labels = visibility(*inputs, **options, refine=args.refine)
     folder = out / 'frames' / token
     folder.mkdir()
-    lidar_preview = occ._write_lidar_layer(folder, raw_points[:, :3], record['current_labels'])
+    lidar_preview = occ._write_lidar_layer(folder, raw_points[:, :3], record.get('point_semantics', record['current_labels']))
     archive = folder / 'labels.npz'
     np.savez_compressed(archive, **{key: labels[key] for key in ('semantics', 'mask_lidar', 'mask_camera')})
     picture = {**occ._packed(labels), 'current': occ._current_frame_preview(
         raw_points[:, :3], record['current_labels'], origin, cameras, grid)}
     if args.refine:
         picture['before'] = occ._packed(visibility(*inputs, **options))
+    source_fields = occ._source_preview(record, viewer, folder, names, lookup, picture)
     payload = folder / 'preview.js'
     index = len(viewer['frames'])
     payload.write_text(f'window.__occ3dFrame({index},' + json.dumps(picture, separators=(',', ':')) + ');\n', encoding='utf-8')
@@ -350,7 +366,7 @@ def _write_frame(dataset, scene, record, scene_cloud, templates, names, lookup, 
             'timestamp_ns': sample.timestamp_ns, 'npz': archive.relative_to(out).as_posix(),
             'sha256': occ._digest(archive), 'ego_pose': _pose(sample.ego_to_scene),
             'lidar_sensors': _lidar_metadata(dataset, sample), 'camera_sensor': camera_metadata,
-            **occ._motion_fields(record),
+            **occ._motion_fields(record), **source_fields,
             **({'sam3_instances': record['sam3_instances']} if 'sam3_instances' in record else {}),
             'statistics': occ._label_stats(labels), 'ego_roof_returns_removed': 0,
             'box_filter': record['box_filter'], 'elapsed_seconds': round(perf_counter() - started, 3)}
@@ -381,13 +397,13 @@ def _preview(args, dataset, selected, targets, classes, grid, work, out, detecto
                                  else occ.SCENE_FUSION_CURRENT_DYNAMIC)}
     names, lookup = occ._taxonomy({'classes': classes}, {})
     video_classes = tracking_classes(args.sam3_track_classes, names) if args.sam3_tracking else None
+    profiles = args.sam3_track_profiles if video_classes else None
     video_palette = None
     if video_classes:
         manifest['options'].update(sam3_tracking=True, sam3_track_classes=list(video_classes.values()),
-                                   sam3_reuse_prompts=args.sam3_reuse_prompts)
-        if args.sam3_reuse_prompts:
-            from tasks.nuscenes_sam3.python.semantic_schema import palette_for, load_colors
-            video_palette = palette_for({c['id']: c['name'] for c in classes}, load_colors(args.classes_file.resolve()))
+                                   sam3_prompt_source='selected_semantic_categories', sam3_track_profiles=profiles)
+        from tasks.nuscenes_sam3.python.semantic_schema import palette_for, load_colors
+        video_palette = palette_for({c['id']: c['name'] for c in classes}, load_colors(args.classes_file.resolve()))
     save_json(out / 'manifest.json', manifest)
     viewer = {'grid': grid, 'classes': list(occ.CLASSES), 'colors': list(occ.OCC3D_COLORS), 'frames': [], 'tracks_by_scene': {}}
     for scene in selected:
@@ -396,15 +412,17 @@ def _preview(args, dataset, selected, targets, classes, grid, work, out, detecto
         stage = 'bevfusion' if detector is not None else ('sam3_association' if video_classes else 'prepare_points')
         print(f'OCC3D_STAGE {stage} {len(scene.samples)} frames in {scene.name}', flush=True)
         records, tracks = _scene_records(scene, detector, names, lookup, work / 'sam3', scene_root / scene.name,
-                                        video_classes=video_classes, side_projection=args.vla_side_projection,
+                                        video_classes=video_classes, profiles=profiles, side_projection=args.vla_side_projection,
                                         min_depth=args.min_depth, video_palette=video_palette)
         if modules['motion_smoothing']:
             from tasks.nuscenes_sam3.python.occ3d_motion import smooth_tracks
-            smooth_tracks(records, tracks)
+            smooth_tracks(records, tracks, profiles)
         read_and_tracking_seconds = perf_counter() - began
         output_records = [record for record in records if record['token'] in targets]
         for record in output_records:
             record['current_labels'] = record['labels'].copy()
+            if video_classes:
+                occ._capture_source(record, occ._apply(record['xyz'], record['scene_to_ego']), names, grid)
         voted = None
         vote_started = perf_counter()
         if modules['occupancy_vote']:
@@ -444,8 +462,6 @@ def main(argv=None):
         parser.error('--samples must be positive and --start-index must be nonnegative')
     if len(set(args.scenes)) != len(args.scenes):
         parser.error('--scenes must contain unique names')
-    if args.sam3_reuse_prompts and not args.sam3_tracking:
-        parser.error('--sam3-reuse-prompts requires --sam3-tracking')
     if args.motion_smoothing and args.disable_bevfusion and not args.sam3_tracking:
         parser.error('KF/EKF + RTS 需要开启 BEVFusion 或 SAM 3 跟踪')
     if not args.disable_bevfusion and args.box_model_root is None:
@@ -496,6 +512,8 @@ def main(argv=None):
         parser.error('SAM 3 跨帧跟踪需要 CUDA')
     try:
         video_classes = tracking_classes(args.sam3_track_classes, names) if args.sam3_tracking else None
+        if video_classes:
+            args.sam3_track_profiles = tracking_profiles(video_classes, args.sam3_track_profiles)
     except ValueError as error:
         parser.error(str(error))
     classes = [{'id': cid, 'name': name} for cid, name in names.items()]
@@ -506,9 +524,10 @@ def main(argv=None):
     print(f'OCC3D_STAGE sam3 {frame_count} fusion frames, {len(targets)} output frames', flush=True)
     _run_sam3(args, selected, targets, categories, names, sam3)
     if video_classes:
-        count = sum(len(c.prompts) for c in categories) if args.sam3_reuse_prompts else len(video_classes)
-        print(f'OCC3D_STAGE sam3_tracking {frame_count} frames, {count} concepts', flush=True)
-        run_video(selected, video_classes, sam3, categories=categories if args.sam3_reuse_prompts else None)
+        video_categories = selected_tracking_categories(categories, video_classes)
+        count = sum(len(c.prompts) for c in video_categories)
+        print(f'OCC3D_STAGE sam3_tracking {frame_count} frames, {count} selected-class prompts', flush=True)
+        run_video(selected, video_classes, sam3, categories=video_categories)
     _preview(args, dataset, selected, targets, classes, grid, work, occ._new_output(out), detector)
     print(f'OCC3D_DONE {out}', flush=True)
     return 0

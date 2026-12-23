@@ -1,4 +1,4 @@
-"""Fuse SAM video tracks using shared return indices, then associate in scene coordinates."""
+"""Fuse same-class SAM tracks by shared returns, proximity or oriented BEV overlap."""
 from __future__ import annotations
 
 from itertools import combinations
@@ -6,14 +6,17 @@ from itertools import combinations
 import cv2
 import numpy as np
 
-from tasks.nuscenes_sam3.python.object_pointclouds import _BICYCLES, _PEDESTRIANS, _VEHICLES
-from tasks.nuscenes_sam3.python.object_tracking import _hungarian
+from tasks.nuscenes_sam3.python.object_pointclouds import _BICYCLES, _DYNAMIC_NAMES, _PEDESTRIANS, _VEHICLES
+from tasks.nuscenes_sam3.python.object_tracking import _hungarian, _iou
+from tasks.nuscenes_sam3.python.occ3d_anchor import ANCHORS_LWH, SIGNS, fit_anchor_box
+from tasks.nuscenes_sam3.python.occ3d_kinematics import TRACK_DEFAULTS, association_cost
 from tasks.nuscenes_sam3.python.occ3d_sam3_video import instances
 
 
 MIN_POINTS = 12
 MIN_SHARED = 8
 MIN_OVERLAP = .30
+MIN_ANCHOR_BEV_IOU = .35
 
 
 def _radius(name):
@@ -43,7 +46,8 @@ def _foreground(xyz, rows, depths, name):
     return np.empty(0, np.intp)
 
 
-def project_instances(sample, points, slices, direct, folder, classes, *, side_projection, min_depth, semantic_names=None):
+def project_instances(sample, points, slices, direct, folder, classes, *, side_projection, min_depth,
+                      semantic_names=None, original_mask=None):
     from tasks.nuscenes_sam3.python.scene_export import project_camera_points
 
     # All six nuScenes views share the same roof-filtered LIDAR_TOP return indices.
@@ -52,7 +56,8 @@ def project_instances(sample, points, slices, direct, folder, classes, *, side_p
     else:
         from tasks.nuscenes_sam3.python.occ3d_vla_pipeline import _projection_rows
     projections = {}
-    video_votes = []
+    fused_votes, foreground_votes = [], []
+    dynamic_ids = [cid for cid, name in (semantic_names or {}).items() if name in _DYNAMIC_NAMES]
     for camera in sample.cameras:
         source = all_rows if slices is None else _projection_rows(camera.name, slices, side_projection)
         geometry = {'intrinsic': camera.intrinsic, 'camera_to_global': camera.camera_to_ego}
@@ -61,14 +66,29 @@ def project_instances(sample, points, slices, direct, folder, classes, *, side_p
         rows = source[indices]
         projections[camera.name] = rows, pixels, depths
         if semantic_names:
-            from tasks.nuscenes_sam3.python.occ3d_sam3_video import video_semantics
-            mask = video_semantics(folder, sample, camera)
-            video_votes.append({'point_indices': rows, 'prediction': mask[pixels[:, 1], pixels[:, 0]]})
-    if video_votes:
+            from tasks.nuscenes_sam3.python.occ3d_sam3_video import fused_camera_mask, video_semantics
+            video = video_semantics(folder, sample, camera)
+            mask = (fused_camera_mask(original_mask(camera), folder, sample, camera, semantic_names, video=video)
+                    if original_mask is not None else video)
+            u, v = pixels.T
+            labels = mask[v, u]
+            fused_votes.append({'point_indices': rows, 'prediction': labels})
+            # A second view of the background cannot outvote a tracked foreground hit.
+            foreground = np.isin(video[v, u], dynamic_ids)
+            if foreground.any():
+                foreground_votes.append({'point_indices': rows[foreground], 'prediction': labels[foreground]})
+    if fused_votes:
         from tasks.nuscenes_sam3.python.occ3d_sam3_video import overlay_semantics
         from tasks.nuscenes_sam3.python.pointcloud_semantics import fuse_point_labels
-        video = fuse_point_labels(len(points), video_votes, max(semantic_names) + 1)['prediction']
-        direct[:] = overlay_semantics(direct, video, semantic_names)
+        size = max(semantic_names) + 1
+        fused = fuse_point_labels(len(points), fused_votes, size)['prediction']
+        if foreground_votes:
+            foreground = fuse_point_labels(len(points), foreground_votes, size)['prediction']
+            fused[foreground != 0] = foreground[foreground != 0]
+        if original_mask is None:
+            direct[:] = overlay_semantics(direct, fused, semantic_names)
+        else:
+            direct[:] = fused
 
     observations = []
     for camera in sample.cameras:
@@ -79,7 +99,9 @@ def project_instances(sample, points, slices, direct, folder, classes, *, side_p
             hit = np.flatnonzero(interior[pixels[:, 1], pixels[:, 0]])
             rows = indices[hit]
             compatible = (direct[rows] == key[1]) | (direct[rows] == 0)
-            rows = _foreground(points, rows[compatible], depths[hit[compatible]], name)
+            rows = rows[compatible]
+            if name in _DYNAMIC_NAMES:
+                rows = _foreground(points, rows, depths[hit[compatible]], name)
             observations.append({'key': key, 'name': name, 'score': score, 'rows': rows,
                                  'timestamp_ns': camera.timestamp_ns})
     return observations
@@ -87,8 +109,21 @@ def project_instances(sample, points, slices, direct, folder, classes, *, side_p
 
 def merge_views(observations, xyz):
     """One cluster per object; never combine competing IDs from the same camera."""
-    valid = [o for o in observations if len(o['rows']) >= MIN_POINTS]
+    # Video IDs and semantics apply to every selected class. Only moving-object
+    # classes can claim point ownership and leave the static scene cloud.
+    valid = [o for o in observations if o['name'] in _DYNAMIC_NAMES and len(o['rows']) >= MIN_POINTS]
     centers = [np.median(xyz[o['rows']], axis=0) for o in valid]
+    footprints = {}
+
+    def footprint(index):
+        # Fit only ambiguous views, once per frame. The final box is fitted
+        # separately on the union of the accepted views' unique returns.
+        if index not in footprints:
+            view = valid[index]
+            box = fit_anchor_box(xyz[view['rows']], view['name'])
+            footprints[index] = np.ascontiguousarray(np.asarray(box['corners_scene'])[:4, :2], dtype=np.float32)
+        return footprints[index]
+
     edges = []
     for i, j in combinations(range(len(valid)), 2):
         a, b = valid[i], valid[j]
@@ -103,12 +138,18 @@ def merge_views(observations, xyz):
         shared = np.intersect1d(a['rows'], b['rows'], assume_unique=True).size
         overlap = shared / min(len(a['rows']), len(b['rows']))
         if shared >= MIN_SHARED and overlap >= MIN_OVERLAP:
-            edges.append((1 + overlap, i, j))
-        elif distance < min(.25, radius * .30) and abs(centers[i][2] - centers[j][2]) < .35:
-            # Different scanners can see the same surface without sharing raw indices.
-            edges.append((.5 - distance, i, j))
+            edges.append((3, overlap, i, j))
+        elif abs(centers[i][2] - centers[j][2]) < .35:
+            # Rank direct point matches first, close centers second, and
+            # rotated anchor overlap last when scanners see different surfaces.
+            if distance < min(.25, radius * .30):
+                edges.append((2, -distance, i, j))
+            elif a['name'] in ANCHORS_LWH:
+                iou = _iou(footprint(i), footprint(j))
+                if iou >= MIN_ANCHOR_BEV_IOU:
+                    edges.append((1, iou, i, j))
     groups = [{i} for i in range(len(valid))]
-    for _, i, j in sorted(edges, reverse=True):
+    for _, _, i, j in sorted(edges, reverse=True):
         a, b = groups[i], groups[j]
         if a is b:
             continue
@@ -153,14 +194,17 @@ def _compatible(name, detector):
 def _observation_box(group, xyz):
     """Bounds for association/display only, never a source of synthesized geometry."""
     cloud = xyz[group['rows']]
-    lo, hi = np.percentile(cloud, [2, 98], axis=0)
-    center = (lo + hi) / 2
-    half = np.maximum((hi - lo) / 2, .05)
-    signs = np.array([[-1,-1,-1], [1,-1,-1], [1,1,-1], [-1,1,-1],
-                      [-1,-1,1], [1,-1,1], [1,1,1], [-1,1,1]])
-    return {'source': 'sam3_lidar', 'center_scene': center.tolist(), 'corners_scene': (center + signs * half).tolist(),
-            'score': group['score'], 'class_id': group['cid'], 'class_name': group['name'],
-            'detector_class_name': 'pedestrian' if group['name'] in _PEDESTRIANS else group['name']}
+    name = group['name']
+    if name in ANCHORS_LWH:
+        geometry = fit_anchor_box(cloud, name)
+    else:
+        lo, hi = np.percentile(cloud, [2, 98], axis=0)
+        center = (lo + hi) / 2
+        half = np.maximum((hi - lo) / 2, .05)
+        geometry = {'center_scene': center.tolist(), 'corners_scene': (center + SIGNS * half).tolist()}
+    return {'source': 'sam3_lidar', **geometry,
+            'score': group['score'], 'class_id': group['cid'], 'class_name': name,
+            'detector_class_name': 'pedestrian' if name in _PEDESTRIANS else name}
 
 
 def associate_boxes(groups, boxes, xyz):
@@ -189,9 +233,10 @@ def associate_boxes(groups, boxes, xyz):
 
 
 class Sam3IdTracker:
-    """Link measured clusters by SAM keys, without a motion model or predicted boxes."""
+    """Associate actual clusters by video identity and per-class position prediction."""
 
-    def __init__(self):
+    def __init__(self, profiles=None):
+        self._profiles = profiles or {}
         self._history = []
         self._active = {}
 
@@ -204,20 +249,19 @@ class Sam3IdTracker:
         costs = np.ones((len(boxes), len(tids) + len(boxes)))
         for i, box in enumerate(boxes):
             keys = set(box['camera_keys'])
+            name = box.get('class_name') or box['detector_class_name']
+            profile = self._profiles.get(name, TRACK_DEFAULTS[name])
             for j, tid in enumerate(tids):
-                last, center, previous = self._active[tid]
-                if self._history[tid - 1]['class_id'] != box['class_id']:
+                _, previous = self._active[tid]
+                track = self._history[tid - 1]
+                if track['class_id'] != box['class_id']:
                     continue
-                distance = np.linalg.norm(np.subtract(box['center_scene'][:2], center[:2]))
-                # Prefer a persistent camera ID. A handoff without a shared key
-                # must be spatially close and cannot contradict a same-camera ID.
                 same = bool(keys & previous)
                 if not same and {k[0] for k in keys} & {k[0] for k in previous}:
                     continue
-                dt = (timestamp_us - last) / 1e6
-                limit = (.75 + 3 * dt) if same else min(1., .25 + 1.5 * dt)
-                if distance < limit:
-                    costs[i, j] = .45 * distance / limit + (0 if same else .5)
+                cost = association_cost(track['observations'], timestamp_us, box['center_scene'], name, profile, same)
+                if cost is not None:
+                    costs[i, j] = cost
         for i, j in enumerate(_hungarian(costs)):
             box = boxes[i]
             if j < len(tids) and costs[i, j] < 1:
@@ -225,9 +269,16 @@ class Sam3IdTracker:
             else:
                 tid = len(self._history) + 1
                 self._history.append({'track_id': tid, 'class_id': box['class_id'],
+                                      'tracking_class': box.get('class_name') or box['detector_class_name'],
                                       'detector_class_name': box['detector_class_name'], 'observations': []})
             box['track_id'] = tid
-            self._active[tid] = (timestamp_us, box['center_scene'], set(box['camera_keys']))
+            keys = set(box['camera_keys'])
+            for other, (_, previous) in list(self._active.items()):
+                if other != tid:
+                    previous.difference_update(keys)
+                    if not previous:
+                        del self._active[other]
+            self._active[tid] = (timestamp_us, keys)
             self._history[tid - 1]['observations'].append({'frame_index': frame_index,
                 'lidar_timestamp_us': timestamp_us, 'center_scene': box['center_scene']})
 

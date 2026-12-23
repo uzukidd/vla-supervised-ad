@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass
 import gc
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -22,10 +23,10 @@ CONCEPTS = {'pedestrian': 'person', 'person': 'person', 'vehicle': 'vehicle',
 
 def add_tracking_args(parser):
     parser.add_argument('--sam3-tracking', action='store_true', help='Run SAM 3 video and multi-camera LiDAR association')
-    parser.add_argument('--sam3-reuse-prompts', action='store_true',
-                        help='Run all configured prompts and overlay video semantics on the single-frame masks')
+    parser.add_argument('--sam3-track-profiles', type=json.loads, default={},
+                        help='JSON per 3D class: max_distance_m per 0.5 s and model (single_integrator/bicycle)')
     parser.add_argument('--sam3-track-classes', default=DEFAULT_TRACK_CLASSES,
-                        help='Comma-separated dynamic class names to track (default: pedestrian)')
+                        help='Comma-separated semantic class names to track; each class reuses its configured prompts (default: pedestrian)')
 
 
 @dataclass(frozen=True)
@@ -84,9 +85,17 @@ def tracking_classes(value, names):
     if len(requested) != len(set(requested)):
         raise ValueError('跟踪类别不能重复')
     for name in requested:
-        if name not in ids or name not in _DYNAMIC_NAMES:
-            raise ValueError(f'请选择类别列表中已有的动态类别：{name!r}')
+        if name not in ids:
+            raise ValueError(f'请选择类别列表中已有的语义类别：{name!r}')
     return {ids[name]: name for name in requested}
+
+
+def selected_tracking_categories(categories, classes):
+    """Use exactly the semantic prompts of the selected class IDs, preserving config order."""
+    selected = [category for category in categories if category.id in classes]
+    if {category.id: category.name.lower() for category in selected} != classes:
+        raise ValueError('跟踪类别与语义类别定义不一致')
+    return selected
 
 
 def _camera_cache(folder, sample, camera, cid):
@@ -166,10 +175,19 @@ def overlay_semantics(original, video, names):
     return np.where(replace, video, original)
 
 
-def fused_camera_mask(original, folder, sample, camera, names):
-    merged = overlay_semantics(original, video_semantics(folder, sample, camera), names)
+def fused_camera_mask(original, folder, sample, camera, names, *, video=None):
+    if video is None:
+        video = video_semantics(folder, sample, camera)
+    merged = overlay_semantics(original, video, names)
     Image.fromarray(merged).save(folder / sample.token / f'fused_{camera.name}_class_ids.png')
     return merged
+
+
+def load_fused_mask(folder, sample, camera):
+    with Image.open(folder / sample.token / f'fused_{camera.name}_class_ids.png') as image:
+        if image.size != (camera.width, camera.height) or image.mode != 'L':
+            raise ValueError(f'Invalid fused mask for {sample.token}/{camera.name}')
+        return np.asarray(image)
 
 
 def _combine_prompts(cache, i, sample, camera, categories, classes, folder):
@@ -216,6 +234,8 @@ def _combine_prompts(cache, i, sample, camera, categories, classes, folder):
 def track_camera(predictor, scene, camera_name, classes, folder, *, categories=None):
     cameras = [next(cam for cam in sample.cameras if cam.name == camera_name) for sample in scene.samples]
     images = [Image.fromarray(scene.load_camera(cam)) for cam in cameras]
+    if categories is not None:
+        categories = selected_tracking_categories(categories, classes)
     if categories:
         with TemporaryDirectory(prefix='occ3d-video-') as tmp:
             cache = Path(tmp)

@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
+from tasks.nuscenes_sam3.python.occ3d_kinematics import association_cost
+
 
 MAX_GAP_SECONDS = 1.5
 INNOVATION_GATE = 9.21  # 99% chi-square threshold for two position dimensions.
@@ -68,6 +70,7 @@ class _Track:
     observations: list = field(default_factory=list)
     # A SAM object number is only meaningful within its scene/camera/concept.
     camera_keys: dict = field(default_factory=dict)
+    tracking_class: str | None = None
 
     def predict(self, dt):
         transition = np.eye(4)
@@ -87,7 +90,8 @@ class _Track:
 class SceneTracker:
     """Associate observed cuboids in timestamp order and assign scene-local IDs."""
 
-    def __init__(self):
+    def __init__(self, profiles=None):
+        self._profiles = profiles or {}
         self._active = []
         self._history = []
         self._previous_us = None
@@ -123,6 +127,17 @@ class SceneTracker:
                     same = any(track.camera_keys.get(key[:2]) == key[2] for key in keys)
                     if category != track.category and not (same and boxes[column]['class_id'] == track.class_id):
                         continue
+                    # For video-backed observations use the selected class model,
+                    # not the detector-only 6 m gate (which rejects highway traffic).
+                    name = boxes[column].get('class_name', category)
+                    profile = self._profiles.get(name)
+                    if keys and profile is not None and track.camera_keys:
+                        if not same and any(key[:2] in track.camera_keys for key in keys):
+                            continue
+                        value = association_cost(track.observations, timestamp_us, center, name, profile, same)
+                        if value is not None:
+                            cost[row, column] = value
+                        continue
                     difference = center[:2] - predicted_xy
                     # A persistent video ID is evidence, never permission to teleport.
                     limit = 6.
@@ -156,6 +171,8 @@ class SceneTracker:
                 track.correct(center)
                 track.footprint = footprint - center[:2]
                 track.last_seen_us = timestamp_us
+            if box.get('camera_keys') and box.get('class_name', category) in self._profiles:
+                track.tracking_class = box.get('class_name', category)
             for key in box.get('camera_keys', ()):
                 for other in self._active:
                     if other is not track and other.camera_keys.get(key[:2]) == key[2]:
@@ -168,5 +185,6 @@ class SceneTracker:
 
     def tracks(self):
         return [{'track_id': track.track_id, 'class_id': track.class_id,
-                 'detector_class_name': track.category, 'observations': track.observations}
+                 'detector_class_name': track.category, 'observations': track.observations,
+                 **({'tracking_class': track.tracking_class} if track.tracking_class else {})}
                 for track in self._history]

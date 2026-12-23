@@ -8,8 +8,11 @@ from pathlib import Path
 
 from shared.python.runtime import save_json
 from tasks.nuscenes_sam3.python.occ3d_grid import add_grid_args, grid_config
+from tasks.nuscenes_sam3.python.occ3d_kinematics import tracking_profiles
 from tasks.nuscenes_sam3.python.occ3d_modules import add_module_args, module_config
-from tasks.nuscenes_sam3.python.occ3d_sam3_video import add_tracking_args, tracking_classes
+from tasks.nuscenes_sam3.python.occ3d_sam3_video import (
+    add_tracking_args, tracking_classes,
+)
 
 
 def _parser():
@@ -120,8 +123,6 @@ def main(argv=None):
         parser.error('--samples must be positive and --start-index must be nonnegative')
     if len(set(args.scenes)) != len(args.scenes):
         parser.error('--scenes must contain unique names')
-    if args.sam3_reuse_prompts and not args.sam3_tracking:
-        parser.error('--sam3-reuse-prompts requires --sam3-tracking')
     if args.sam3_tracking and args.device != 'cuda':
         parser.error('SAM 3 跨帧跟踪需要 CUDA')
     if args.motion_smoothing and args.disable_bevfusion and not args.sam3_tracking:
@@ -159,9 +160,9 @@ def main(argv=None):
         try:
             categories = categories_from_txt(classes_file)
             names = taxonomy_from_categories(categories)
-            if args.sam3_reuse_prompts:
-                modules['video_categories'] = categories
             modules['video_classes'] = tracking_classes(args.sam3_track_classes, names)
+            modules['sam3_track_profiles'] = tracking_profiles(modules['video_classes'], args.sam3_track_profiles)
+            modules['video_categories'] = categories
             modules['video_dir'] = work / 'sam3_video'
         except ValueError as error:
             parser.error(str(error))

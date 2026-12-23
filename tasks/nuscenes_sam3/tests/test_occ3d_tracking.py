@@ -112,7 +112,7 @@ class SamTrackingTests(unittest.TestCase):
             self.assertTrue((ids[~keep] == 0).all())
             self.assertEqual(tracked['sam3_instances'][0]['global_id'], 1)
 
-    def test_all_video_prompts_merge_overlaps_and_protect_foreground(self):
+    def test_selected_video_prompts_merge_overlaps_and_protect_foreground(self):
         from shared.python.sam3 import Category
         from tasks.nuscenes_sam3.python.occ3d_sam3_video import fused_camera_mask, video_semantics
 
@@ -143,16 +143,17 @@ class SamTrackingTests(unittest.TestCase):
             folder = Path(tmp)
             for sample in samples:
                 (folder / sample.token).mkdir()
-            track_camera(predictor, scene, camera.name, {2: 'vehicle'}, folder, categories=categories)
-            self.assertEqual(predictor.seen, ['road', 'truck', 'van', 'person'])
-            self.assertEqual(predictor.closed, 4)
+            track_camera(predictor, scene, camera.name, {2: 'vehicle'}, folder,
+                         categories=[categories[1], categories[2]])
+            self.assertEqual(predictor.seen, ['truck', 'van'])
+            self.assertEqual(predictor.closed, 2)
             for sample in samples:
                 raw = np.zeros((4, 13), np.uint8)
                 raw[:, 0] = 3
                 raw[:, -1] = 1
                 video = video_semantics(folder, sample, camera)
                 fused = fused_camera_mask(raw, folder, sample, camera, names)
-                np.testing.assert_array_equal(fused[0], [3, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 0, 1])
+                np.testing.assert_array_equal(fused[0], [3, 0, 0, 0, 2, 2, 2, 2, 2, 2, 0, 0, 1])
                 self.assertEqual(raw[0, 5], 0)
                 from tasks.nuscenes_sam3.python.occ3d_generator import _camera_overlay
                 from tasks.nuscenes_sam3.python.semantic_schema import palette_for
@@ -170,12 +171,97 @@ class SamTrackingTests(unittest.TestCase):
                 direct = np.array([0, 1, 0, 1], np.uint8)
                 project_instances(sample, xyz, None, direct, folder, {2: 'vehicle'}, side_projection=False,
                                   min_depth=1., semantic_names=names)
-                np.testing.assert_array_equal(direct, [1, 2, 3, 1])
+                np.testing.assert_array_equal(direct, [0, 2, 0, 1])
+
+    def test_static_and_custom_classes_have_local_ids_without_moving_boxes(self):
+        from shared.python.sam3 import Category
+        from tasks.nuscenes_sam3.python.occ3d_sam3_video import video_semantics
+        from tasks.nuscenes_sam3.python.occ3d_cross_camera import project_instances
+        from unittest.mock import patch
+        categories = [Category(1, 'road', ('road', 'paved street')), Category(2, 'vehicle', ('car',)),
+                      Category(3, 'MySign', ('blue sign',))]
+        names = {c.id: c.name for c in categories}
+        cam = SimpleNamespace(name='CAM_FRONT', width=13, height=4, intrinsic=np.eye(3),
+                              camera_to_ego=np.eye(4), timestamp_ns=0)
+        samples = [SimpleNamespace(token=str(i), cameras=[cam]) for i in range(2)]
+        scene = SimpleNamespace(samples=samples, name='test', load_camera=lambda _: np.full((4, 13, 3), 255, np.uint8))
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for sample in samples:
+                (folder / sample.token).mkdir()
+            for cid in (1, 3):
+                classes = tracking_classes(names[cid], names)
+                predictor = FakePredictor()
+                with patch.object(predictor, 'handle_request', wraps=predictor.handle_request) as calls:
+                    track_camera(predictor, scene, cam.name, classes, folder, categories=categories)
+                    texts = [call.args[0]['text'] for call in calls.call_args_list if 'text' in call.args[0]]
+                    self.assertEqual(texts, list(categories[cid - 1].prompts))
+                for sample in samples:
+                    self.assertTrue((video_semantics(folder, sample, cam) == cid).all())
+                    self.assertEqual(len(list(instances(folder, sample, cam, classes))), 1)
+                    xyz = np.array([[x*2., y*2., 2.] for x in range(2, 11) for y in (1.5, 2.5)])
+                    direct = np.zeros(len(xyz), np.uint8)
+                    views = project_instances(sample, xyz, None, direct, folder, classes, side_projection=False,
+                                              min_depth=1., semantic_names=names)
+                    self.assertTrue((direct == cid).all())
+                    self.assertEqual(views[0]['key'], (cam.name, cid, 0))
+                    self.assertGreaterEqual(len(views[0]['rows']), 12)
+                    self.assertEqual(merge_views(views, xyz), [])
+
+    def test_fused_camera_pixel_labels_are_used_before_multiview_voting(self):
+        from tasks.nuscenes_sam3.python.occ3d_cross_camera import project_instances
+        from tasks.nuscenes_sam3.python.occ3d_sam3_video import load_fused_mask
+        cameras = [SimpleNamespace(name=channel, width=8, height=8, intrinsic=np.eye(3), camera_to_ego=np.eye(4))
+                   for channel in ('first', 'second')]
+        sample = SimpleNamespace(token='key', cameras=cameras)
+        names = {0: 'unassigned', 1: 'sidewalk', 2: 'bike', 3: 'road'}
+        xyz = np.array([[4., 4., 2.], [6., 6., 2.], [8., 8., 2.]])
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / sample.token).mkdir()
+            for camera in cameras:
+                mask = np.zeros((8, 8), np.uint8)
+                if camera.name == 'second':
+                    mask[2, 2] = 2
+                    mask[3, 3] = 3
+                Image.fromarray(mask).save(folder / 'key' / f'video_{camera.name}_class_ids.png')
+            direct = np.zeros(3, np.uint8)
+            project_instances(sample, xyz, None, direct, folder, {}, side_projection=False, min_depth=1.,
+                              semantic_names=names, original_mask=lambda _: np.ones((8, 8), np.uint8))
+            # A video foreground hit wins. Conflicting static labels use the first view on a tie.
+            np.testing.assert_array_equal(direct, [2, 1, 1])
+            np.testing.assert_array_equal(load_fused_mask(folder, sample, cameras[1]).diagonal()[2:5], [2, 3, 1])
+
+    def test_native_bike_wins_over_background_without_inventing_an_occ_subtype(self):
+        from tasks.nuscenes_sam3.python.occ3d_generator import _capture_source, _source_preview
+        from tasks.nuscenes_sam3.python.occ3d_grid import grid_config
+        from tasks.nuscenes_sam3.python.semantic_schema import palette_for
+        names = {0: 'unassigned', 1: 'sidewalk', 2: 'bike'}
+        grid = grid_config((0, 0, 0), (3, 1, 1), 1.)
+        xyz = np.array([[.1, .2, .3], [.2, .2, .3], [1.2, .2, .3], [2.2, .2, .3]])
+        rec = dict(xyz=xyz, source_labels=np.array([2, 1, 2, 1], np.uint8),
+                   labels=np.array([255, 13, 6, 13], np.uint8), dynamic=np.array([True, False, True, False]),
+                   owner=np.array([23, 0, 24, 0]), boxes=[], scene_to_ego=np.eye(4), video_palette=palette_for(names))
+        _capture_source(rec, xyz, names, grid)
+        cloud = (np.repeat(xyz, 8, axis=0), np.full(32, 13, np.uint8))
+        sem, _, _ = _voxelize_frame(cloud, rec, {}, grid['lower'], grid['upper'], 1.)
+        np.testing.assert_array_equal(sem.ravel(), [0, 6, 13])
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'frames' / 'key'
+            path.mkdir(parents=True)
+            viewer, picture = {}, {}
+            fields = _source_preview(rec, viewer, path, names, np.array([255, 13, 255]), picture)
+            self.assertEqual(viewer['native_ids'], [2])
+            with np.load(Path(tmp) / fields['sam3_semantics']) as archive:
+                np.testing.assert_array_equal(archive['point_class_ids'], rec['source_labels'])
+                np.testing.assert_array_equal(archive['source_class_ids'], [2, 2, 1])
+                self.assertEqual(archive['class_names'][2], 'bike')
 
     def test_class_validation(self):
         names = {0:'unassigned', 2:'road', 4:'vehicle', 9:'pedestrian'}
         self.assertEqual(tracking_classes('pedestrian, vehicle', names), {9:'pedestrian',4:'vehicle'})
-        for bad in ('road', 'dog', 'vehicle,vehicle', '', None):
+        self.assertEqual(tracking_classes('road', names), {2:'road'})
+        for bad in ('unassigned', 'dog', 'vehicle,vehicle', '', None):
             with self.assertRaises(ValueError):
                 tracking_classes(bad, names)
 
@@ -223,7 +309,10 @@ class SamTrackingTests(unittest.TestCase):
         from tasks.nuscenes_sam3.python import occ3d_vla_pipeline as vla
         from tasks.nuscenes_sam3.python import object_tracking
         sample = SimpleNamespace(token='frame', timestamp_ns=0, ego_to_scene=np.eye(4))
-        scene = SimpleNamespace(name='test', samples=[sample], load_lidar=lambda *a, **kw: (cloud(), None, {}))
+        sample.ego_to_scene[:3, 3] = [5., 1., 0.]
+        origins = np.repeat([[1., 0., 2.], [-1., 0., 1.]], [16, 24], axis=0)
+        slices = {'front': slice(0, 16), 'rear': slice(16, 40)}
+        scene = SimpleNamespace(name='test', samples=[sample], load_lidar=lambda *a, **kw: (cloud(), origins, slices))
         lookup = np.full(256, 255, np.uint8)
         lookup[9] = 7
         views = [obs('left_front', 0, range(40)), obs('left_rear', 1, range(40))]
@@ -243,6 +332,9 @@ class SamTrackingTests(unittest.TestCase):
                 self.assertTrue((records[0]['labels'] == 7).all())
                 self.assertFalse(records[0]['boxes'])
                 if enabled:
+                    stops, sensors = zip(*records[0]['lidar_scans_scene'])
+                    self.assertEqual(stops, (16, 40))
+                    np.testing.assert_allclose(sensors, [[6., 1., 2.], [4., 1., 1.]])
                     self.assertEqual([o['global_id'] for o in records[0]['sam3_instances']], [1, 1])
 
     def test_sam3_without_kalman_preserves_view_handoff_and_rejects_jumps(self):

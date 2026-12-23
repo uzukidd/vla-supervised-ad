@@ -127,9 +127,22 @@
       .module > .check { font-size: .82rem; padding-left: 9px; gap: 7px; }
     }
     .check { display: inline-flex; align-items: center; gap: 7px; min-height: 29px; font-size: .87rem; cursor: pointer; }
-    .tracking-choices { display: flex; flex-wrap: wrap; gap: 8px; }
-    .tracking-choices .check { padding: 6px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); }
-    .tracking-choices .check:has(:checked) { border-color: #8fcab4; color: var(--brand); background: var(--mint); }
+    .tracking-choices { border: 1px solid var(--line); border-radius: 6px; background: var(--surface); overflow: auto; max-height: 440px; }
+    .track-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(130px, .65fr) minmax(127px, .65fr); align-items: center; gap: 8px 14px; padding: 7px 12px; }
+    .track-row + .track-row { border-top: 1px solid #e6ecef; }
+    .track-row .check { overflow-wrap: anywhere; }
+    .track-row .control { min-width: 0; min-height: 32px; padding: 5px 8px; font-variant-numeric: tabular-nums; }
+    .track-row:has(input:checked) { background: var(--mint); }
+    .track-row:has(input:checked) .check { color: var(--brand); font-weight: 600; }
+    .track-head { position: sticky; top: 0; z-index: 1; background: #eef3f5; font-size: .8rem; color: var(--muted); font-weight: 600; }
+    .track-camera-only { grid-column: 2 / -1; font-size: .8rem; color: var(--muted); }
+    .track-field span { display: none; }
+    @media (max-width: 680px) {
+      .track-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 10px; }
+      .track-row .check, .track-camera-only { grid-column: 1 / -1; }
+      .track-head { display: none; }
+      .track-field span { display: block; margin-bottom: 4px; font-size: .76rem; color: var(--muted); }
+    }
     .class-list { display: grid; gap: 8px; margin-top: 10px; }
     .class-row { display: grid; grid-template-columns: minmax(85px, 1fr) minmax(85px, 1fr) 49px minmax(128px, 1.65fr) auto; gap: 8px; align-items: end; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: #f8fafb; }
     .class-row input[type="color"] { padding: 4px; }
@@ -275,17 +288,16 @@
                 <div class="module" id="sam3TrackingOption">
                   <label class="check"><input id="sam3_tracking" type="checkbox" aria-describedby="sam3TrackingHelp"> SAM 3 跨帧与跨相机跟踪</label>
                   <div class="module-options">
-                    <div class="field" id="trackingTitle">跟踪类别（可多选）</div>
+                    <div class="field" id="trackingTitle">视频追踪语义类别（与下方语义类别同步，可多选）</div>
                     <div class="tracking-choices" id="trackingChoices" role="group" aria-labelledby="trackingTitle"></div>
                     <input id="sam3_track_classes" type="hidden" value="pedestrian">
-                    <label class="check"><input type="checkbox" id="sam3_reuse_prompts" aria-describedby="reusePromptsHelp"> 复用“类别与提示词”的全部提示词，叠加视频语义</label>
-                    <p id="reusePromptsHelp"></p>
-                    <p id="sam3TrackingHelp">支持 nuScenes 和 VLA，仅限 CUDA。上方多选项决定哪些动态类别参与实例跟踪。</p>
+                    <p id="selectedPromptsHelp" class="muted small"></p>
+                    <p id="sam3TrackingHelp">勾选类别后可修改三维关联参数。距离以 0.5 秒为基准，按实际帧间隔换算并保留定位余量。单积分器按速度直线外推，自行车模型按车速和转向预测。仅支持 CUDA。</p>
                   </div>
                 </div>
                 <div class="module">
                   <label class="check"><input id="motion_smoothing" type="checkbox" aria-describedby="motionHelp"> KF/EKF + RTS 轨迹平滑</label>
-                  <div class="module-options"><p id="motionHelp">需要开启 BEVFusion 或 SAM 3 跟踪。行人使用 KF，车辆使用 CTRV-EKF，再通过 RTS 平滑整段轨迹。3D 预览显示运动方向和速度，短缺口标记为插值，不改写占据标签。</p></div>
+                  <div class="module-options"><p id="motionHelp">需要开启 BEVFusion 或 SAM 3 跟踪。按各类别选择的运动学模型估计速度，再通过 RTS 平滑整段轨迹。3D 预览显示运动方向和速度，短缺口标记为插值，不改写占据标签。</p></div>
                 </div>
                 <div class="module" id="vlaProjectionOption" hidden>
                   <label class="check"><input id="vla_side_projection" type="checkbox" aria-describedby="vlaProjectionHelp"> 前后 LiDAR 补投侧相机</label>
@@ -444,7 +456,7 @@
       dynamic_sampling: 'dynamic_sampling', dynamic_voxel_size: 'dynamic_voxel_size', min_depth: 'min_depth',
       knn: 'knn', knn_k: 'knn_k', knn_radius: 'knn_radius', knn_min_neighbors: 'knn_min_neighbors',
       occupancy_vote: 'occupancy_vote', occupancy_vote_percent: 'occupancy_vote_percent',
-      sam3_tracking: 'sam3_tracking', sam3_track_classes: 'sam3_track_classes', sam3_reuse_prompts: 'sam3_reuse_prompts',
+      sam3_tracking: 'sam3_tracking', sam3_track_classes: 'sam3_track_classes',
       vla_side_projection: 'vla_side_projection',
       dynamic_densification: 'dynamic_densification',
       legacy_occupancy_vote: 'legacy_occupancy_vote',
@@ -713,49 +725,89 @@
       if (motion.disabled) motion.checked = false;
     }
 
-    const trackingLabels = {pedestrian: '行人', person: '行人', vehicle: '车辆', bike: '两轮车', rider: '骑行者',
-      car: '小汽车', truck: '卡车', bus: '公交车', trailer: '挂车', construction_vehicle: '工程车', bicycle: '自行车', motorcycle: '摩托车'};
-
     function trackingKeys(value) {
       return value.split(',').map(name => name.trim().toLowerCase()).filter(Boolean);
     }
 
     function trackingOptions(classes) {
-      const allowed = new Set(state.boot?.sam3_dynamic_classes ?? Object.keys(trackingLabels));
-      return new Set(classes.map(row => row.name.trim().toLowerCase()).filter(name => allowed.has(name)));
+      const options = new Map();
+      for (const row of classes) {
+        const name = row.name.trim().toLowerCase();
+        if (name && !['unassigned', 'unlabeled', 'ignore'].includes(name)) options.set(name, row);
+      }
+      return options;
     }
 
-    function renderTrackingChoices() {
+    function readTrackingProfiles() {
+      return Object.fromEntries([...$('trackingChoices').querySelectorAll('[data-track-class]')].map(row => [
+        row.dataset.trackClass, {max_distance_m: row.querySelector('input[type=number]').valueAsNumber,
+          model: row.querySelector('select').value},
+      ]));
+    }
+
+    function renderTrackingChoices(profiles = readTrackingProfiles()) {
       const choices = $('trackingChoices');
       const selected = new Set(trackingKeys($('sam3_track_classes').value));
       const options = trackingOptions(readClassFields());
-      choices.replaceChildren();
-      for (const name of options) {
+      const defaults = state.boot?.tracking_defaults ?? {};
+      const headings = ['跟踪类别', '最大移动距离 (m / 0.5 s)', '运动学模型'];
+      const head = element('div', undefined, 'track-row track-head');
+      head.append(...headings.map(text => element('span', text)));
+      choices.replaceChildren(head);
+      const rows = [...options].sort(([a], [b]) => Number(Object.hasOwn(defaults, b)) - Number(Object.hasOwn(defaults, a)));
+      for (const [name, row] of rows) {
+        const line = element('div', undefined, 'track-row');
         const label = element('label', undefined, 'check');
         const input = element('input');
         input.type = 'checkbox';
         input.value = name;
         input.checked = selected.has(name);
-        label.append(input, trackingLabels[name] ? `${trackingLabels[name]} · ${name}` : name);
-        choices.append(label);
+        const title = row.display_name.trim();
+        label.append(input, title && title !== row.name.trim() ? `${title} · ${row.name.trim()}` : row.name.trim());
+        line.append(label);
+        if (Object.hasOwn(defaults, name)) {
+          line.dataset.trackClass = name;
+          const profile = profiles[name] ?? defaults[name];
+          const distance = element('input', undefined, 'control');
+          Object.assign(distance, {type: 'number', min: '0.01', max: '200', step: 'any', required: true});
+          distance.value = Number.isFinite(profile.max_distance_m) ? profile.max_distance_m : '';
+          const model = element('select', undefined, 'control');
+          model.append(new Option('单积分器', 'single_integrator'), new Option('自行车模型', 'bicycle'));
+          model.value = profile.model;
+          for (const [i, field] of [distance, model].entries()) {
+            const wrapper = element('label', undefined, 'track-field');
+            field.setAttribute('aria-label', `${name} ${headings[i + 1]}`);
+            wrapper.append(element('span', headings[i + 1]), field);
+            line.append(wrapper);
+          }
+        } else {
+          line.append(element('span', '仅相机内跟踪 · 不生成三维轨迹', 'track-camera-only'));
+        }
+        choices.append(line);
       }
-      if (!options.size) choices.append(element('span', '请先在下方添加行人、车辆等动态类别。', 'muted small'));
+      if (!options.size) choices.append(element('span', '请先在下方添加语义类别。', 'muted small'));
       $('sam3_track_classes').value = [...selected].filter(name => options.has(name)).join(',');
       syncTracking();
     }
 
-    function updatePromptCount() {
-      const count = readClassFields().reduce((sum, row) => sum + new Set(row.prompts.split('|').map(p => p.trim()).filter(Boolean)).size, 0);
-      $('reusePromptsHelp').textContent = `开启后，每路相机依次运行全部 ${count} 条提示词（含静态类别），每个场景共 ${count * 6} 次序列推理。视频分割覆盖对应区域，保留其余单帧语义。动态目标优先。`;
+    function updateSelectedPrompts() {
+      const selected = new Set(trackingKeys($('sam3_track_classes').value));
+      const prompts = readClassFields().filter(row => selected.has(row.name.trim().toLowerCase()))
+        .flatMap(row => [...new Set(row.prompts.split('|').map(p => p.trim()).filter(Boolean))]);
+      $('selectedPromptsHelp').textContent = prompts.length
+        ? `每路相机运行 ${prompts.length} 条提示词 · ${prompts.join(' | ')}`
+        : '请先勾选视频追踪类别，并为其配置提示词。';
     }
 
     function syncTracking() {
       const enabled = $('sam3_tracking');
       enabled.disabled = $('device').value !== 'cuda';
       if (enabled.disabled) enabled.checked = false;
-      $('sam3_reuse_prompts').disabled = !enabled.checked;
-      if (!enabled.checked) $('sam3_reuse_prompts').checked = false;
-      updatePromptCount();
+      for (const row of $('trackingChoices').querySelectorAll('[data-track-class]')) {
+        const active = row.querySelector('input[type=checkbox]').checked;
+        for (const field of row.querySelectorAll('input[type=number], select')) field.disabled = !active;
+      }
+      updateSelectedPrompts();
       enabled.setCustomValidity(enabled.checked && !$('sam3_track_classes').value ? '请至少勾选一个跟踪类别。' : '');
       syncMotion();
       updateModuleSummaries();
@@ -872,7 +924,7 @@
       const fallbacks = {
         samples: 1, start_index: 0, device: 'cuda', box_backend: 'auto', box_score_threshold: 0.3,
         occlusion: true, refine: false, fps: false, fps_points: 40000,
-        motion_smoothing: false, disable_bevfusion: false, sam3_tracking: false, sam3_reuse_prompts: false, sam3_track_classes: 'pedestrian',
+        motion_smoothing: false, disable_bevfusion: false, sam3_tracking: false, sam3_track_classes: 'pedestrian',
         dynamic_sampling: 'voxel', dynamic_voxel_size: 0.05, min_depth: 0.2,
         knn: false, knn_k: 5, knn_radius: 0.6, knn_min_neighbors: 3,
         occupancy_vote: false, occupancy_vote_percent: 50, dynamic_densification: true, legacy_occupancy_vote: false, vla_side_projection: false,
@@ -966,19 +1018,28 @@
       if (settings.motion_smoothing && settings.disable_bevfusion && !settings.sam3_tracking) {
         throw new Error('KF/EKF + RTS 需要开启 BEVFusion 或 SAM 3 跟踪。');
       }
-      if (typeof settings.sam3_reuse_prompts !== 'boolean' || (settings.sam3_reuse_prompts && !settings.sam3_tracking)) {
-        throw new Error('复用提示词需要开启 SAM 3 跨帧跟踪。');
-      }
       if (settings.sam3_tracking) {
         if (settings.device !== 'cuda') throw new Error('SAM 3 跟踪需要 CUDA。');
         const keys = trackingKeys(settings.sam3_track_classes);
         const available = trackingOptions(classes);
         if (!keys.length || new Set(keys).size !== keys.length || keys.some(name => !available.has(name))) {
-          throw new Error('请至少勾选一个已有的动态类别，且不能重复。');
+          throw new Error('请至少勾选一个已配置的语义类别，且不能重复。');
+        }
+      }
+      const profiles = settings.sam3_track_profiles === undefined ? {} : settings.sam3_track_profiles;
+      if (!profiles || typeof profiles !== 'object' || Array.isArray(profiles)) throw new Error('跟踪参数格式无效。');
+      const defaults = state.boot.tracking_defaults ?? {};
+      const selected = trackingKeys(settings.sam3_track_classes);
+      for (const [name, profile] of Object.entries(profiles)) {
+        if (!Object.hasOwn(defaults, name) || !selected.includes(name) || !profile ||
+            !Number.isFinite(profile.max_distance_m) || profile.max_distance_m < .01 || profile.max_distance_m > 200 ||
+            !['single_integrator', 'bicycle'].includes(profile.model)) {
+          throw new Error(`请检查 ${name} 的跟踪类别、最大移动距离（0.01–200 m）和运动学模型。`);
         }
       }
       const {grid_lower, grid_upper, voxel_size} = validateGrid(settings);
       const fields = Object.fromEntries(Object.keys(generationFields).map(key => [key, settings[key]]));
+      fields.sam3_track_profiles = profiles;
       if (version !== 'vla') delete fields.min_depth;
       return {dataset_id, version, scenes: [...scenes], classes, grid_lower, grid_upper, voxel_size, ...fields};
     }
@@ -989,6 +1050,9 @@
         if (key === 'disable_bevfusion') return [key, !field.checked];
         return [key, field.type === 'checkbox' ? field.checked : field.type === 'number' ? field.valueAsNumber : field.value];
       }));
+      const selected = new Set(trackingKeys(fields.sam3_track_classes));
+      fields.sam3_track_profiles = Object.fromEntries(Object.entries(readTrackingProfiles())
+        .filter(([name]) => selected.has(name)));
       return validateGeneration({
         dataset_id: $('dataset').value, version: $('version').value, scenes: [...state.selected].sort(),
         classes: readClassFields(), ...readGridFields(), ...fields,
@@ -1047,7 +1111,7 @@
         }
         // Older version 1 configs omit newer module settings.
         const settings = validateGeneration({
-          motion_smoothing: false, disable_bevfusion: false, sam3_tracking: false, sam3_reuse_prompts: false, sam3_track_classes: 'pedestrian',
+          motion_smoothing: false, disable_bevfusion: false, sam3_tracking: false, sam3_track_classes: 'pedestrian',
           dynamic_sampling: 'voxel', dynamic_voxel_size: 0.05, min_depth: 0.2,
           occupancy_vote: false, occupancy_vote_percent: 50, dynamic_densification: true, legacy_occupancy_vote: false, vla_side_projection: false, ...config.settings,
         });
@@ -1069,7 +1133,7 @@
         writeGrid(settings.grid_lower, settings.grid_upper, settings.voxel_size);
         $('classRows').replaceChildren();
         settings.classes.forEach(row => addClass(row));
-        renderTrackingChoices();
+        renderTrackingChoices(settings.sam3_track_profiles);
         message('taskError', '');
         renderGridSummary();
         renderScenes();
@@ -1413,11 +1477,11 @@
         if (settings.disable_bevfusion && !Object.hasOwn(state.boot.defaults ?? {}, 'disable_bevfusion')) {
           throw new Error('当前服务还不支持禁用 BEVFusion。请重启 Occ3D 生成器后再提交任务。');
         }
-        if (settings.sam3_reuse_prompts && !Object.hasOwn(state.boot.defaults ?? {}, 'sam3_reuse_prompts')) {
-          throw new Error('请重启 Occ3D 生成器以加载视频提示词复用。');
+        if (settings.sam3_tracking && !state.boot.tracking_defaults) {
+          throw new Error('请重启 Occ3D 生成器以加载分类别距离和运动学模型。');
         }
-        if (settings.sam3_tracking && settings.version !== 'vla' && !state.boot.sam3_dynamic_classes) {
-          throw new Error('请重启 Occ3D 生成器以加载 nuScenes 跨帧跟踪。');
+        if (settings.sam3_tracking && !state.boot.sam3_semantic_tracking) {
+          throw new Error('请重启 Occ3D 生成器以加载完整的语义跟踪类别。');
         }
         if (settings.sam3_tracking && !Object.hasOwn(state.boot.defaults ?? {}, 'sam3_tracking')) {
           throw new Error('请重启 Occ3D 生成器以加载 SAM 3 跨帧跟踪。');
@@ -1476,8 +1540,8 @@
       syncTracking();
     });
     $('classRows').addEventListener('input', event => {
-      if (event.target.name === 'name') renderTrackingChoices();
-      if (event.target.name === 'prompts') updatePromptCount();
+      if (['name', 'display_name'].includes(event.target.name)) renderTrackingChoices();
+      if (event.target.name === 'prompts') updateSelectedPrompts();
     });
     $('device').addEventListener('change', syncTracking);
     $('fps').addEventListener('change', syncSampling);
