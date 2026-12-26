@@ -178,6 +178,8 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
 
         <label id="current-occupancy-option" hidden><input id="current-occupancy" type="checkbox" disabled> 仅本帧占据 / Current frame only</label>
         <label id="all-classes-option" hidden><input id="all-classes" type="checkbox" checked> 全选语义 / All classes</label>
+        <label id="road-layer-option" hidden title="按场景实例着色，显示最终占据网格上的路面，不受语义类别或可见性筛选影响。"><input id="show-roads" type="checkbox"> 道路表面实例</label>
+        <label id="road-only-option" hidden><input id="roads-only" type="checkbox"> 仅看路面</label>
         <label id="lidar-layer-option" hidden><input id="show-lidar-points" type="checkbox" aria-describedby="lidar-layer-status"> 显示点云 / LiDAR points</label>
         <label id="object-box-option" hidden><input id="show-object-boxes" type="checkbox"> 检测框 / Boxes</label>
         <label id="object-track-option" hidden><input id="show-object-tracks" type="checkbox"> 追踪轨迹 / Tracks</label>
@@ -243,6 +245,11 @@ input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
           <label for="unknown-opacity">未知体素不透明度 / Unknown opacity <output id="unknown-opacity-value" for="unknown-opacity">12%</output></label>
           <input id="unknown-opacity" type="range" min="0" max="100" step="1" value="12">
         </div>
+      </section>
+      <section class="panel" id="road-panel" hidden>
+        <div class="panel-heading"><h2>道路表面实例</h2><span class="caption">整帧体素数</span></div>
+        <ul id="road-legend" class="legend"></ul>
+        <p class="caption" id="road-note"></p>
       </section>
       <section class="panel" aria-labelledby="legend-heading">
         <div class="panel-heading"><h2 id="legend-heading">Semantic legend</h2><span class="caption">Voxel count</span></div>
@@ -369,6 +376,9 @@ function openPreview(data) {
   const legend = [];
   const enabledClasses = new Set(occupiedIds);
   const allClasses = $('all-classes');
+  const roadToggle = $('show-roads');
+  const roadOnly = $('roads-only');
+  const noClasses = new Set();
   const lidarToggle = $('show-lidar-points');
   const lidarStatus = $('lidar-layer-status');
   let lidarRequest = null;
@@ -528,7 +538,54 @@ function openPreview(data) {
     return viewMode === 'orbit' && currentOccupancy.checked && Boolean(frameData?.current);
   }
 
+  function activeRoads() {
+    return roadToggle.checked && !roadToggle.disabled ? frameData?.roads : null;
+  }
+
+  function decodeRoads(volume, payload) {
+    const bytes = Uint8Array.from(atob(payload.road_cells), c => c.charCodeAt(0));
+    if (bytes.length % 8) throw new Error('Invalid road cells');
+    const view = new DataView(bytes.buffer);
+    const entries = new Map();
+    for (const row of payload.road_instances) {
+      if (!Number.isSafeInteger(row.id) || row.id <= 0 || entries.has(row.id)) throw new Error('Invalid road ID');
+      const hue = (row.id * .61803398875 - .16) * 6;
+      const rgb = [0, 4, 2].map(d => Math.round(248 - 180 * Math.max(0, Math.min(1, (hue + d) % 6, 4 - (hue + d) % 6))));
+      entries.set(row.id, {...row, rgb});
+    }
+    volume.roads = new Map();
+    volume.roadEntries = [...entries.values()];
+    for (let pos = 0; pos < bytes.length; pos += 8) {
+      const index = view.getUint32(pos, true), road = entries.get(view.getUint32(pos + 4, true));
+      if (!road || !volume.occupied_mask?.[index] || volume.semantics[index] === free || volume.roads.has(index)) {
+        throw new Error('Invalid road voxel');
+      }
+      volume.roads.set(index, road);
+    }
+  }
+
+  function showRoadLegend() {
+    const legend = $('road-legend');
+    legend.replaceChildren();
+    for (const road of frameData.roadEntries ?? []) {
+      const li = document.createElement('li');
+      const swatch = document.createElement('span');
+      swatch.className = 'swatch';
+      swatch.style.background = `rgb(${road.rgb.join(',')})`;
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = `R${road.id} · ${road.class_name}`;
+      li.append(swatch, name, formatCount.format(road.voxel_count));
+      legend.append(li);
+    }
+    $('road-note').textContent = frameData.roads?.size ? '按场景编号 · 仅标记最终占据体素' : '本帧无匹配的路面体素';
+  }
+
   function syncOccupancyMode() {
+    $('road-layer-option').hidden = !frameData?.roads;
+    roadToggle.disabled = !frameData?.roads || currentOccupancyActive() || stageSelect.value === 'before';
+    $('road-layer-option').title = roadToggle.disabled ? '请切换到最终融合网格（Exported）并关闭仅本帧占据' : '按场景实例着色，不受语义类别或可见性筛选影响';
+    $('road-panel').hidden = $('road-only-option').hidden = !activeRoads();
     currentOccupancy.disabled = !frameData?.current;
     currentOccupancy.title = frameData && !frameData.current
       ? '此预览没有本帧体素数据 / No current-frame voxels saved' : '';
@@ -646,8 +703,10 @@ function openPreview(data) {
 
   function renderVoxels() {
     if (viewMode !== 'orbit' || !frameData) return;
+    const roads = activeRoads();
+    const only = roads && roadOnly.checked;
     const { shown, total } = orbitView.update(displayedVolume(), maskSelect.value,
-      showUnknown.checked, enabledClasses, voxelSampling.valueAsNumber);
+      showUnknown.checked && !only, only ? noClasses : enabledClasses, voxelSampling.valueAsNumber, roads);
     $('orbit-count').hidden = false;
     $('orbit-count').textContent = shown === total
       ? `显示 ${formatCount.format(shown)} 个体素 / Visible voxels`
@@ -687,6 +746,7 @@ function openPreview(data) {
     const z = Number(height.value);
     const mask = maskSelect.value;
     const pixels = image.data;
+    const roads = activeRoads();
     counts = new Uint32Array(names.length);
     let changed = 0;
     for (let row = 0; row < nx; row++) {
@@ -708,6 +768,7 @@ function openPreview(data) {
         } else if (!enabledClasses.has(id)) {
           color = emptyColor;
         }
+        if (roads) color = roads.get(offset)?.rgb ?? (roadOnly.checked ? emptyColor : color);
         const pixel = (row * ny + col) * 4;
         pixels[pixel] = color[0];
         pixels[pixel + 1] = color[1];
@@ -756,9 +817,10 @@ function openPreview(data) {
     const mask = maskSelect.value;
     const id = colorClass(volume, offset, mask);
     const semantic = id === unknown ? occ3dOccupiedSemantic(volume, offset) : id;
-    const hidden = id === unknown
+    const road = activeRoads()?.get(offset);
+    const hidden = !road && (activeRoads() && roadOnly.checked || (id === unknown
       ? !showUnknown.checked || (semantic !== null && !enabledClasses.has(semantic))
-      : id === free || (id !== blank && !enabledClasses.has(id));
+      : id === free || (id !== blank && !enabledClasses.has(id))));
     const center = [x, y, z].map((index, axis) => formatMeters.format(lower[axis] + (index + .5) * resolution));
     cursor.style.left = `${100 * (col + .5) / ny}%`;
     cursor.style.top = `${100 * (row + .5) / nx}%`;
@@ -767,6 +829,10 @@ function openPreview(data) {
     $('voxel-name').textContent = id === blank ? 'Blank' : semantic === null ? names[unknown]
       : semantic > blank ? `${names[semantic]} · SAM 3 (${nativeIds[semantic - blank - 1]})`
       : `${names[semantic].replaceAll('_', ' ')} · ID ${semantic}`;
+    if (road) {
+      $('voxel-swatch').style.background = `rgb(${road.rgb.join(',')})`;
+      $('voxel-name').textContent = `R${road.id} · ${road.class_name}`;
+    }
     $('voxel-position').textContent = `[${x}, ${y}, ${z}] · (${center.join(', ')}) m center`;
     let state = 'Occupied';
     if (id === free) state = 'Free';
@@ -797,6 +863,7 @@ function openPreview(data) {
 
   function showFrame(volume) {
     frameData = volume;
+    showRoadLegend();
     if (!volume.before) stageSelect.value = 'after';
     height.disabled = nz < 2;
     $('empty').hidden = true;
@@ -895,6 +962,7 @@ function openPreview(data) {
         volume = decodeVolume(request.payload);
         if (request.payload.before != null) volume.before = decodeVolume(request.payload.before);
         if (request.payload.current != null) volume.current = decodeCurrentVolume(request.payload.current);
+        if (request.payload.road_instances) decodeRoads(volume, request.payload);
         if (request.payload.source_cells) {
           const bytes = Uint8Array.from(atob(request.payload.source_cells), c => c.charCodeAt(0));
           const view = new DataView(bytes.buffer);
@@ -1091,7 +1159,16 @@ function openPreview(data) {
       renderVoxels();
     });
   });
-  for (const control of [stageSelect, maskSelect, showUnknown]) control.addEventListener('change', renderFrame);
+  roadToggle.addEventListener('change', () => {
+    // Open the best populated slice, without changing any voxel coordinates.
+    if (activeRoads()?.size && viewMode === 'slice') {
+      const levels = new Uint32Array(nz);
+      for (const cell of activeRoads().keys()) levels[cell % nz]++;
+      height.value = levels.indexOf(Math.max(...levels));
+    }
+    renderFrame();
+  });
+  for (const control of [stageSelect, maskSelect, showUnknown, roadOnly]) control.addEventListener('change', renderFrame);
   for (const control of [showObjectBoxes, showObjectTracks, $('show-motion'), $('show-velocity')]) {
     control.addEventListener('change', renderObjectOverlays);
   }

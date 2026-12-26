@@ -77,6 +77,8 @@ def package_export(input_dir, output_file, *, media_root=None):
                     if not lidars or not cameras:
                         raise ValueError(f'Missing sensor references for {scene}/{token}')
                     members = [(frame['gt_path'], 'gts')]
+                    if 'road_instances' in frame:
+                        members.append((frame['road_instances'], 'gts'))
                     if 'sam3_semantics' in frame:
                         members.append((frame['sam3_semantics'], 'gts'))
                     members.extend((camera['img_path'], 'imgs') for camera in cameras.values())

@@ -122,6 +122,23 @@ class Occ3DDiscoveryTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     generator.start({**request, **bad})
 
+    def test_road_module_runs_without_object_tracking(self):
+        from tasks.nuscenes_sam3.python.occ3d_vla_pipeline import _parser
+        self.vla(self.datasets / 'raw')
+        generator = self.generator()
+        request = dict(scenes=['scene_0002'], road_instances=True, road_classes='driveable_surface, sidewalk',
+                       disable_bevfusion=True)
+        with patch.object(generator, '_schedule', side_effect=lambda run, cmd: (run, cmd)):
+            run, cmd = generator.start(request)
+            args = _parser().parse_args(cmd[4:])
+            self.assertTrue(args.road_instances)
+            self.assertFalse(args.sam3_tracking)
+            self.assertEqual(args.road_classes, 'driveable_surface,sidewalk')
+            self.assertEqual(run['config']['road_classes'], args.road_classes)
+            for bad in ({'road_instances': 'true'}, {'road_classes':'car'}, {'device':'cpu'}, {'road_classes':''}):
+                with self.assertRaises(ValueError):
+                    generator.start({**request, **bad})
+
     def test_custom_ui_classes_replace_defaults_for_image_and_video(self):
         from tasks.nuscenes_sam3.python.semantic_schema import categories_from_txt
         from tasks.nuscenes_sam3.python.occ3d_sam3_video import selected_tracking_categories, tracking_classes

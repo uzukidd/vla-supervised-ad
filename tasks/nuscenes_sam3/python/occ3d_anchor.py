@@ -72,36 +72,6 @@ def refine_aligned_center(cloud, center, size, yaw):
     return result
 
 
-def _face_weights(points, origins, half):
-    """Per-return XY face votes. The sign of the face comes from its scan origin."""
-    visible = np.abs(origins[:, :2]) > half[:2]
-    weights = visible.astype(float)
-    oblique = visible.all(axis=1)
-    if not oblique.any():
-        return weights
-
-    # Only ambiguous views need normals. OpenCV keeps the best K distances,
-    # avoiding a dense NxN matrix. Reject line-like and non-planar patches.
-    xyz = np.ascontiguousarray(points, dtype=np.float32)
-    distances, ids = cv2.batchDistance(xyz[oblique], xyz, cv2.CV_32F,
-                                      normType=cv2.NORM_L2SQR, K=min(15, len(xyz)))
-    patches = points[ids]
-    patches -= patches.mean(axis=1, keepdims=True)
-    values, vectors = np.linalg.eigh(patches.transpose(0, 2, 1) @ patches)
-    normal = vectors[:, :, 0]
-    normal[np.sum(normal * (origins[oblique] - points[oblique]), axis=1) < 0] *= -1
-    cosine = normal[:, :2] * np.sign(origins[oblique, :2])
-    planar = (values[:, 1] > .02 * values[:, 2]) & (values[:, 0] < .25 * values[:, 1])
-    votes = np.where(cosine >= np.cos(np.deg2rad(20)), 1.,
-                     np.where(cosine >= np.cos(np.deg2rad(40)), .5, 0.))
-    votes[~planar] = 0.
-    # Sparse scans cannot reliably estimate normals. Propose both faces with
-    # weaker support; the first-hit test below disambiguates them after fitting.
-    votes[distances[:, -1] > .8**2] = .5
-    weights[oblique] = votes
-    return weights
-
-
 def _first_hit_axes(points, origins, half, shift):
     """Slab intersection with the proposed box. -1 means no forward hit."""
     direction = points - origins
@@ -117,73 +87,101 @@ def _first_hit_axes(points, origins, half, shift):
     return np.where(hit, entry.argmax(axis=1), -1)
 
 
-def align_visible_faces(cloud, origins, center, size, yaw):
-    """Translate a course-aligned car in XY, never inferring its front/back heading."""
+def _fit_visible_edges(points, sensors):
+    """Fit unordered, perpendicular BEV axes with no course or length prior."""
+    # A quarter turn spans every unordered pair. Use signed sensor-facing
+    # quantiles and a truncated nearest-edge loss so roof hits need not fit.
+    angles = np.deg2rad(np.arange(0., 90., .5))
+    c, s = np.cos(angles), np.sin(angles)
+    axes = np.stack((c, -s, s, c), axis=1).reshape(-1, 2, 2)
+    local = points[:, :2] @ axes
+    side = np.sign(np.median(sensors[:, :2], axis=0) @ axes)
+    side[side == 0] = 1.
+    signed = local * side[:, None, :]
+    face = np.quantile(signed, .95, axis=1, method='hazen')
+    residual = np.abs(signed - face[:, None, :])
+    # Give a grazing view no credit for a spurious second edge. At this
+    # stage there is no candidate center, so test against the actual lines.
+    outside = (sensors[:, :2] @ axes) * side[:, None, :] > face[:, None, :] + .05
+    residual[~outside] = np.inf
+    distance = residual.min(axis=2)
+    best = np.argmin(np.minimum(distance, .18).sum(axis=1))
+    nearest = residual[best].argmin(axis=1)
+    support = []
+    for axis in (0, 1):
+        rows = np.flatnonzero((nearest == axis) & (distance[best] <= .12))
+        if len(rows) < max(4, .10 * len(points)):
+            continue
+        patch = np.column_stack((local[best, rows, 1-axis], points[rows, 2]))
+        span = np.ptp(np.percentile(patch, [5, 95], axis=0), axis=0)
+        if span[0] >= .45 and span[1] >= .15 and np.linalg.eigvalsh(np.cov(patch.T))[0] >= .035**2:
+            support.append((axis, rows))
+    if not support or sum(len(rows) for _, rows in support) < max(6, .35 * len(points)):
+        return None
+    return axes[best], side[best], face[best], support
+
+
+def fit_visible_car(cloud, origins, center, size, course):
+    """Resolve the two edge-anchored rectangles by unsigned course agreement."""
     center = np.asarray(center, dtype=float)
     half = np.asarray(size) / 2
-    c, s = np.cos(yaw), np.sin(yaw)
-    rotation = np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
-    local = (cloud - center) @ rotation
-    # Keep the roof and lower fringe out of the plane fit, not the coverage test.
-    body = np.abs(local[:, 2]) < .8 * half[2]
-    points = local[body]
-    if len(points) < 12:
-        return center
-    sensors = (np.broadcast_to(origins, local.shape)[body] - center) @ rotation
-    weights = _face_weights(points, sensors, half)
-    shift = np.zeros(2)
-    support = {}
-    for axis in (0, 1):
-        across = 1 - axis
-        eligible = (weights[:, axis] > 0) & (np.abs(points[:, across]) < .9 * half[across])
-        if not eligible.any():
+    delta = cloud - center
+    body = np.abs(delta[:, 2]) < .8 * half[2]
+    if body.sum() < 8:
+        return None
+    sensors = np.broadcast_to(origins, cloud.shape)[body] - center
+    fit = _fit_visible_edges(delta[body], sensors)
+    if fit is None:
+        return None
+    axes, side, face, support = fit
+    direction = np.array([np.cos(course), np.sin(course)])
+    local = delta.copy()
+    local[:, :2] = delta[:, :2] @ axes
+    origins_local = sensors.copy()
+    origins_local[:, :2] = sensors[:, :2] @ axes
+    candidates = []
+    for longitudinal in (0, 1):
+        bounds = half[[longitudinal, 1-longitudinal, 2]]
+        # Both placements share the same near corner. With just one line,
+        # keep the tangential component of the initial center unchanged.
+        shift = np.zeros(2)
+        for axis, _ in support:
+            shift[axis] = side[axis] * (face[axis] + .05 - bounds[axis])
+        alignment = direction @ axes[:, longitudinal]
+        candidates.append((abs(alignment), longitudinal, bounds, shift))
+    agreement, longitudinal, bounds, shift = max(candidates, key=lambda item: item[0])
+    if agreement < np.cos(np.deg2rad(35)) or np.any(np.abs(shift) > bounds[:2] + .1):
+        return None
+    # Allow a few cm of clearance adjustment to retain previously covered
+    # returns. A single marginal hit matters on a sparse scan.
+    reference = delta[:, :2] @ np.array([direction, [-direction[1], direction[0]]]).T
+    inside = (np.abs(reference) <= half[:2] + 1e-5).all(axis=1) & (np.abs(delta[:, 2]) <= half[2] + 1e-5)
+    if inside.any():
+        lower = local[inside, :2].max(axis=0) - bounds[:2]
+        upper = local[inside, :2].min(axis=0) + bounds[:2]
+        adjusted = np.clip(shift, lower, upper)
+        for axis, _ in support:
+            if lower[axis] <= upper[axis] and abs(adjusted[axis] - shift[axis]) <= .05:
+                shift[axis] = adjusted[axis]
+    # A weak second edge must not veto a well-supported single face.
+    choices = [support]
+    if len(support) == 2:
+        choices.extend([[item] for item in sorted(support, key=lambda item: -len(item[1])) if len(item[1]) >= 6])
+    for faces in choices:
+        offset = shift.copy()
+        if len(faces) == 1:
+            offset[1 - faces[0][0]] = 0.
+        hits = _first_hit_axes(local[body], origins_local, bounds, offset)
+        if any(np.count_nonzero(hits[rows] == axis) < max(3, .6 * len(rows)) for axis, rows in faces):
             continue
-        # Positive signed distance points toward the sensor for either face.
-        sign = np.sign(np.sum(np.sign(sensors[eligible, axis]) * weights[eligible, axis]))
-        rows = np.flatnonzero(eligible & (sign * sensors[:, axis] > half[axis]))
-        if len(rows) < 12:
+        after = (np.abs(local - np.r_[offset, 0.]) <= bounds + 1e-5).all(axis=1)
+        if inside.sum() - after.sum() > .03 * len(cloud):
             continue
-        distances = sign * points[rows, axis]
-        confidence = weights[rows, axis]
-        order = np.argsort(distances)
-        quantiles = (np.cumsum(confidence[order]) - .5 * confidence[order]) / confidence.sum()
-        face = np.interp(.95, quantiles, distances[order])
-        band = np.abs(distances - face) <= .12
-        # At least 40% of votes must form a narrow surface, not a loose cloud.
-        # A sparse, half-weight patch needs at least 12 votes in the band.
-        if confidence[band].sum() < max(6., .4 * confidence.sum()):
-            continue
-        offset = sign * (face + .05 - half[axis])
-        if abs(offset) > half[axis] + .10:
-            continue
-        shift[axis] = offset
-        support[axis] = rows[band]
-
-    # Validate only after the initial translation: a biased RTS center can
-    # place the original first intersection metres ahead of a real return.
-    while support:
-        hits = _first_hit_axes(points, sensors, half, shift)
-        for axis, rows in list(support.items()):
-            matched = rows[hits[rows] == axis]
-            if len(matched) >= 10 and len(matched) >= .6 * len(rows):
-                patch = points[matched][:, [1 - axis, 2]]
-                span = np.ptp(np.percentile(patch, [5, 95], axis=0), axis=0)
-                # A diagonal scan line can span both dimensions but is not a surface.
-                if span[0] >= .5 and span[1] >= .2 and np.linalg.eigvalsh(np.cov(patch.T))[0] >= .05**2:
-                    continue
-            shift[axis] = 0.
-            del support[axis]
-            break  # Recheck the remaining face on the new box.
-        else:
-            break
-    if not support:
-        return center
-    limit = half + 1e-5
-    before = (np.abs(local) <= limit).all(axis=1)
-    after = (np.abs(local - np.r_[shift, 0.]) <= limit).all(axis=1)
-    if before.sum() - after.sum() > .03 * len(local):
-        return center
-    return center + rotation[:, :2] @ shift
+        axis = axes[:, longitudinal]
+        if direction @ axis < 0:
+            axis = -axis
+        return center + np.r_[axes @ offset, 0.], float(np.arctan2(axis[1], axis[0])), len(faces)
+    return None
 
 
 def _search(xy, z, angles, dx, dy, size, typical, step_deg):

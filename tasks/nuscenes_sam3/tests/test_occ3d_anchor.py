@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 from tasks.nuscenes_sam3.python.occ3d_anchor import (
-    ANCHORS_LWH, align_visible_faces, box_corners, fit_anchor_box, refine_aligned_center,
+    ANCHORS_LWH, box_corners, fit_anchor_box, fit_visible_car, refine_aligned_center,
 )
 from tasks.nuscenes_sam3.python.occ3d_cross_camera import associate_boxes, merge_views
 from tasks.nuscenes_sam3.python.occ3d_generator import _viewer_frame_objects
@@ -216,6 +216,24 @@ class AnchorTests(unittest.TestCase):
                       points + [0., .1, 3.], points + [10., 10., 0.]):
             np.testing.assert_array_equal(refine_aligned_center(cloud, center, size, 0.), center)
 
+    def test_same_l_corner_gives_two_placements_without_rotating_to_course(self):
+        points = np.array([[x, y, z] for t in np.linspace(.1, 1.5, 12) for z in (-.35, .35)
+                           for x, y in [(-.7, .7-t), (-.7+t, .7)]])
+        angle = np.deg2rad(24.)
+        c, s = np.cos(angle), np.sin(angle)
+        rotation = np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
+        center = np.array([12., -4., 1.])
+        cloud = center + points @ rotation.T
+        sensor = center + rotation @ [-8., 8., .3]
+        for degrees, expected, long_axis in [(8, [1.75, -.25, 0], 0), (188, [1.75, -.25, 0], 0),
+                                             (81, [.25, -1.75, 0], 1)]:
+            with self.subTest(course=degrees):
+                fitted, yaw, count = fit_visible_car(cloud, sensor, center, [5., 2., 2.], angle + np.deg2rad(degrees))
+                self.assertEqual(count, 2)
+                np.testing.assert_allclose((fitted - center) @ rotation, expected, atol=1e-6)
+                self.assertAlmostEqual(np.sin(yaw - angle - long_axis * np.pi/2), 0., places=6)
+        self.assertIsNone(fit_visible_car(cloud, sensor, center, [5., 2., 2.], angle + np.pi/4))
+
     def test_single_visible_face_fits_even_with_full_coverage(self):
         size = np.array(ANCHORS_LWH['car'][2])
         center = np.array([14., -5., 2.])
@@ -231,15 +249,17 @@ class AnchorTests(unittest.TestCase):
                     local[:, [0, 1]] = local[:, [axis, 1 - axis]]
                     normal = sign * rotation[:, axis]
                     points = center + local @ rotation.T
-                    corrected = align_visible_faces(points, center + normal * 8, center, size, angle)
-                    np.testing.assert_allclose(corrected, center + (.36 + .05 - size[axis]/2) * normal)
+                    corrected, yaw, count = fit_visible_car(points, center + normal * 8, center, size, angle)
+                    self.assertEqual(count, 1)
+                    np.testing.assert_allclose(corrected, center + (.36 + .05 - size[axis]/2) * normal, atol=.015)
 
-    def test_oblique_normals_separate_two_faces_and_ignore_roof(self):
+    def test_oblique_edges_separate_two_faces_and_ignore_roof(self):
         rear = [[-1.4, y, z] for y in np.linspace(-.85, .55, 16) for z in np.linspace(-.5, .5, 9)]
         side = [[x, .65, z] for x in np.linspace(-1.3, 2., 34) for z in np.linspace(-.5, .5, 9)]
         roof = [[x, y, .9] for x in np.linspace(-1.4, 2., 27) for y in np.linspace(-.85, .65, 15)]
         cloud = np.array(rear + side + roof)
-        corrected = align_visible_faces(cloud, [-8., 6., .3], np.zeros(3), [5., 2., 2.], 0.)
+        corrected, yaw, count = fit_visible_car(cloud, [-8., 6., .3], np.zeros(3), [5., 2., 2.], 0.)
+        self.assertEqual(count, 2)
         np.testing.assert_allclose(corrected, [1.05, -.3, 0.], atol=.001)
 
     def test_visible_face_rejects_weak_or_occluded_planes_and_coverage_loss(self):
@@ -251,9 +271,9 @@ class AnchorTests(unittest.TestCase):
         for cloud, origin in [(plane[:10], [-8, 0, 0]), (line, [-8, 0, 0]), (plane, [0, 0, 0]),
                               (plane, [-4, 0, 150]), (np.vstack((plane, fringe)), [-8, 0, 0]),
                               (spread, [-8, 0, 0])]:
-            np.testing.assert_array_equal(align_visible_faces(cloud, origin, np.zeros(3), [5, 2, 2], 0.), 0.)
+            self.assertIsNone(fit_visible_car(cloud, origin, np.zeros(3), [5, 2, 2], 0.))
 
-    def test_visible_faces_follow_scan_rows_and_do_not_modify_raw_rts_or_gaps(self):
+    def test_refilter_uses_fitted_centers_and_keeps_raw_observations_and_gaps(self):
         frames = []
         size = [5., 2., 2.]
         rear = np.array([[-.35, y, z] for y in np.linspace(-.8, .65, 10) for z in (-.4, .4)])
@@ -268,12 +288,22 @@ class AnchorTests(unittest.TestCase):
                                lidar_scans_scene=[(80, center + [-7, 0, 0]), (100, center + [0, 6, 0])]))
         track = dict(track_id=1, detector_class_name='car')
         smooth_tracks(frames, [track])
+        from tasks.nuscenes_sam3.python.occ3d_motion import _filter
+        expected = [dict(source='sam3_lidar', center_scene=[i+2.1, -.25, 1.]) if i != 3 else None
+                    for i in range(7)]
+        forward, smooth = _filter(np.arange(7)*.5, expected, True)
         for i, frame in enumerate(frames):
             state, = frame['motion_states']
             self.assertEqual(state['rts_center_scene'], track['rts_observations'][i]['center_scene'])
+            np.testing.assert_allclose(state['filtered_center_scene'], forward[i][0][:3], atol=1e-6)
+            np.testing.assert_allclose(state['rts_center_scene'], smooth[i][0][:3], atol=1e-6)
+            self.assertIsNone(state['body_yaw_rad'])
             if i == 3:
+                self.assertNotIn('fitted_center_scene', state)
                 self.assertEqual(state['center_scene'], state['rts_center_scene'])
             else:
+                self.assertEqual(state['fitted_face_count'], 2)
+                np.testing.assert_allclose(state['fitted_center_scene'], expected[i]['center_scene'])
                 self.assertEqual(state['raw_center_scene'], [i, 0., 1.])
                 np.testing.assert_allclose(state['center_scene'], [i + 2.1, -.25, 1.], atol=1e-5)
                 np.testing.assert_allclose(np.mean(state['corners_scene'], axis=0), state['center_scene'])

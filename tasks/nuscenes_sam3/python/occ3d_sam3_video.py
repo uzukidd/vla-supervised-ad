@@ -22,6 +22,8 @@ CONCEPTS = {'pedestrian': 'person', 'person': 'person', 'vehicle': 'vehicle',
 
 
 def add_tracking_args(parser):
+    parser.add_argument('--road-instances', action='store_true', help='Track static surface instances on occupied voxels')
+    parser.add_argument('--road-classes', default='driveable_surface', help='Comma-separated surface class names')
     parser.add_argument('--sam3-tracking', action='store_true', help='Run SAM 3 video and multi-camera LiDAR association')
     parser.add_argument('--sam3-track-profiles', type=json.loads, default={},
                         help='JSON per 3D class: max_distance_m per 0.5 s and model (single_integrator/bicycle)')
@@ -88,6 +90,13 @@ def tracking_classes(value, names):
         if name not in ids:
             raise ValueError(f'请选择类别列表中已有的语义类别：{name!r}')
     return {ids[name]: name for name in requested}
+
+
+def road_classes(value, names):
+    selected = tracking_classes(value, names)
+    if _DYNAMIC_NAMES.intersection(selected.values()):
+        raise ValueError('道路表面实例只能选择静态语义类别')
+    return selected
 
 
 def selected_tracking_categories(categories, classes):
@@ -190,7 +199,7 @@ def load_fused_mask(folder, sample, camera):
         return np.asarray(image)
 
 
-def _combine_prompts(cache, i, sample, camera, categories, classes, folder):
+def _combine_prompts(cache, i, sample, camera, categories, classes, folder, instance_only=()):
     # Reduce one frame at a time so adding prompts does not retain all full-size masks in RAM.
     h, w = camera.height, camera.width
     labels = np.zeros((h, w), np.uint8)
@@ -208,9 +217,11 @@ def _combine_prompts(cache, i, sample, camera, categories, classes, folder):
                         continue
                     # Prefer foreground. Within a group higher confidence wins, then config order.
                     rank = float(score) + (2. if dynamic else 0.)
-                    update = mask & (rank > best)
-                    labels[update] = cid
-                    best[update] = rank
+                    # A roads-only prompt must never override the semantic or object tracking pass.
+                    if cid not in instance_only:
+                        update = mask & (rank > best)
+                        labels[update] = cid
+                        best[update] = rank
                     if cid in classes:
                         index = int(local) * len(category.prompts) + p
                         _merge_tracks(tracks, index, score, mask, p)
@@ -220,7 +231,8 @@ def _combine_prompts(cache, i, sample, camera, categories, classes, folder):
         selected = np.packbits(labels == cid, axis=1)
         ids, scores, masks = [], [], []
         for local, score, bits in tracks:
-            bits &= selected
+            if cid not in instance_only:
+                bits &= selected
             if bits.any():
                 ids.append(local)
                 scores.append(score)
@@ -231,7 +243,7 @@ def _combine_prompts(cache, i, sample, camera, categories, classes, folder):
     Image.fromarray(labels).save(_semantic_path(folder, sample, camera))
 
 
-def track_camera(predictor, scene, camera_name, classes, folder, *, categories=None):
+def track_camera(predictor, scene, camera_name, classes, folder, *, categories=None, instance_only=()):
     cameras = [next(cam for cam in sample.cameras if cam.name == camera_name) for sample in scene.samples]
     images = [Image.fromarray(scene.load_camera(cam)) for cam in cameras]
     if categories is not None:
@@ -245,7 +257,7 @@ def track_camera(predictor, scene, camera_name, classes, folder, *, categories=N
                         np.savez_compressed(cache / f'{category.id}_{p}_{i}.npz', ids=ids, scores=scores, bits=bits)
                     print(f'OCC3D_VIDEO {scene.name} {camera_name} {category.name} {len(images)} frames {text!r}', flush=True)
             for i, sample in enumerate(scene.samples):
-                _combine_prompts(cache, i, sample, cameras[i], categories, classes, folder)
+                _combine_prompts(cache, i, sample, cameras[i], categories, classes, folder, instance_only)
         return
     for cid, name in classes.items():
         concept = CONCEPTS.get(name, name.replace('_', ' '))
@@ -254,7 +266,7 @@ def track_camera(predictor, scene, camera_name, classes, folder, *, categories=N
         print(f'OCC3D_VIDEO {scene.name} {camera_name} {name} {len(images)} frames', flush=True)
 
 
-def run_video(scenes, classes, folder, *, categories=None):
+def run_video(scenes, classes, folder, *, categories=None, instance_only=()):
     import torch
     from sam3.model_builder import build_sam3_video_predictor
 
@@ -267,7 +279,8 @@ def run_video(scenes, classes, folder, *, categories=None):
             for sample in scene.samples:
                 (folder / sample.token).mkdir(parents=True, exist_ok=True)
             for camera in scene.samples[0].cameras:
-                track_camera(predictor, scene, camera.name, classes, folder, categories=categories)
+                track_camera(predictor, scene, camera.name, classes, folder, categories=categories,
+                             instance_only=instance_only)
     finally:
         predictor.shutdown()
         del predictor

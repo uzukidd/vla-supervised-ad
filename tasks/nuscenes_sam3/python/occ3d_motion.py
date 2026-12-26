@@ -13,7 +13,7 @@ import numpy as np
 from tasks.nuscenes_sam3.python.object_pointclouds import _BICYCLES, _VEHICLES
 from tasks.nuscenes_sam3.python.occ3d_kinematics import wheelbase
 from tasks.nuscenes_sam3.python.object_tracking import MAX_GAP_SECONDS
-from tasks.nuscenes_sam3.python.occ3d_anchor import SIGNS, align_visible_faces, box_corners, refine_aligned_center
+from tasks.nuscenes_sam3.python.occ3d_anchor import SIGNS, box_corners, fit_visible_car, refine_aligned_center
 
 
 TURN_CLASSES = _VEHICLES | _BICYCLES | {'rider'}
@@ -170,6 +170,32 @@ def _track_size(boxes):
     return result, bool(rigid)
 
 
+def _velocity(state, turn):
+    return state[3] * np.array([cos(state[4]), sin(state[4])]) if turn else state[3:5]
+
+
+def _car_fits(frames, boxes, smooth, tid, size, turn):
+    fits = {}
+    for i, (frame, box, (prior, _)) in enumerate(zip(frames, boxes, smooth, strict=True)):
+        if (not box or box.get('source') != 'sam3_lidar' or box.get('box_yaw_rad') is None
+                or box.get('yaw_rad') is not None or not frame.get('lidar_scans_scene')
+                or 'owner' not in frame or 'xyz' not in frame):
+            continue
+        velocity = _velocity(prior, turn)
+        if np.linalg.norm(velocity) < MIN_DIRECTION_SPEED:
+            continue
+        rows = np.flatnonzero(frame['owner'] == tid)
+        stops, origins = zip(*frame['lidar_scans_scene'])
+        sensors = np.asarray(origins)[np.searchsorted(stops, rows, side='right')]
+        # Use measured centers, not previously smoothed positions, for the new
+        # observations. The first pass only resolves the long/short axis choice.
+        fit = fit_visible_car(frame['xyz'][rows], sensors, box['center_scene'], size,
+                              atan2(velocity[1], velocity[0]))
+        if fit is not None:
+            fits[i] = fit
+    return fits
+
+
 def _segment(records, indices, observations, name, tid, segment, model=None):
     frames = records[indices[0]:indices[-1] + 1]
     boxes = [observations.get(i) for i in range(indices[0], indices[-1] + 1)]
@@ -183,10 +209,18 @@ def _segment(records, indices, observations, name, tid, segment, model=None):
     anchor_only = not oriented and all(b.get('box_yaw_rad') is not None for b in measured)
     known_speed = len(indices) > 1
     valid_rate = len(indices) >= 3
+    fits = _car_fits(frames, boxes, smooth, tid, size, turn) if name == 'car' and known_speed else {}
+    if fits:
+        # Re-run the whole segment, including prediction-only gaps. An edge
+        # direction modulo pi is not a detector heading measurement.
+        updated = boxes.copy()
+        for i, (center, _, _) in fits.items():
+            updated[i] = dict(boxes[i], center_scene=center.tolist())
+        forward, smooth = _filter(times, updated, turn, length)
     path = []
     last_yaw = 0.
-    for frame, box, (filtered, _), (x, p) in zip(frames, boxes, forward, smooth, strict=True):
-        velocity = x[3] * np.array([cos(x[4]), sin(x[4])]) if turn else x[3:5]
+    for i, (frame, box, (filtered, _), (x, p)) in enumerate(zip(frames, boxes, forward, smooth, strict=True)):
+        velocity = _velocity(x, turn)
         speed = float(np.linalg.norm(velocity))
         moving = known_speed and speed >= MIN_DIRECTION_SPEED
         course = atan2(velocity[1], velocity[0]) if moving else None
@@ -196,17 +230,18 @@ def _segment(records, indices, observations, name, tid, segment, model=None):
         # Below MIN_DIRECTION_SPEED keep the fitted axis, carrying it across gaps.
         anchor_yaw = box.get('box_yaw_rad') if box else None
         center = x[:3]
-        if anchor_yaw is not None and box.get('yaw_rad') is None:
+        if i in fits:
+            fitted, yaw, _ = fits[i]
+            center = np.r_[fitted[:2], x[2]]
+        elif anchor_yaw is not None and name == 'car' and frame.get('lidar_scans_scene') and box.get('yaw_rad') is None:
+            # Uncertain geometry: keep the measured axis, not a forced course rotation.
+            yaw = anchor_yaw
+        elif anchor_yaw is not None and box.get('yaw_rad') is None:
             yaw = course if moving else anchor_yaw
             if moving and box.get('source') == 'sam3_lidar' and 'owner' in frame and 'xyz' in frame:
                 rows = np.flatnonzero(frame['owner'] == tid)
                 points = frame['xyz'][rows]
                 center = refine_aligned_center(points, center, size, yaw)
-                scans = frame.get('lidar_scans_scene')
-                if name == 'car' and scans and len(rows) >= 12:
-                    stops, origins = zip(*scans)
-                    sensors = np.asarray(origins)[np.searchsorted(stops, rows, side='right')]
-                    center = align_visible_faces(points, sensors, center, size, yaw)
         elif box is None and anchor_only:
             yaw = course if moving else last_yaw
         else:
@@ -229,8 +264,11 @@ def _segment(records, indices, observations, name, tid, segment, model=None):
             'yaw_rate_rad_s': rate,
             'size_lwh_m': size, 'box_yaw_rad': yaw, 'corners_scene': corners.tolist(),
         }
+        if i in fits:
+            state['fitted_center_scene'] = fits[i][0].tolist()
+            state['fitted_face_count'] = fits[i][2]
         frame['motion_states'].append(state)
-        # Per-frame box corrections must not introduce jitter into the RTS path.
+        # Keep the continuous final RTS path distinct from observed box edges.
         path.append({'lidar_timestamp_us': frame['timestamp_us'], 'center_scene': state['rts_center_scene'],
                      'observed': state['observed'], 'segment': segment})
     return path

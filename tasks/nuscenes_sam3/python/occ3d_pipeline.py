@@ -11,7 +11,7 @@ from tasks.nuscenes_sam3.python.occ3d_grid import add_grid_args, grid_config
 from tasks.nuscenes_sam3.python.occ3d_kinematics import tracking_profiles
 from tasks.nuscenes_sam3.python.occ3d_modules import add_module_args, module_config
 from tasks.nuscenes_sam3.python.occ3d_sam3_video import (
-    add_tracking_args, tracking_classes,
+    add_tracking_args, road_classes, tracking_classes,
 )
 
 
@@ -123,7 +123,7 @@ def main(argv=None):
         parser.error('--samples must be positive and --start-index must be nonnegative')
     if len(set(args.scenes)) != len(args.scenes):
         parser.error('--scenes must contain unique names')
-    if args.sam3_tracking and args.device != 'cuda':
+    if (args.sam3_tracking or args.road_instances) and args.device != 'cuda':
         parser.error('SAM 3 跨帧跟踪需要 CUDA')
     if args.motion_smoothing and args.disable_bevfusion and not args.sam3_tracking:
         parser.error('KF/EKF + RTS 需要开启 BEVFusion 或 SAM 3 跟踪')
@@ -155,13 +155,16 @@ def main(argv=None):
 
     dataset = args.dataset_dir.resolve(strict=True)
     classes_file = args.classes_file.resolve(strict=True)
-    if args.sam3_tracking:
+    if args.sam3_tracking or args.road_instances:
         from tasks.nuscenes_sam3.python.semantic_schema import categories_from_txt, taxonomy_from_categories
         try:
             categories = categories_from_txt(classes_file)
             names = taxonomy_from_categories(categories)
-            modules['video_classes'] = tracking_classes(args.sam3_track_classes, names)
-            modules['sam3_track_profiles'] = tracking_profiles(modules['video_classes'], args.sam3_track_profiles)
+            if args.road_instances:
+                modules['road_classes'] = road_classes(args.road_classes, names)
+            if args.sam3_tracking:
+                modules['video_classes'] = tracking_classes(args.sam3_track_classes, names)
+                modules['sam3_track_profiles'] = tracking_profiles(modules['video_classes'], args.sam3_track_profiles)
             modules['video_categories'] = categories
             modules['video_dir'] = work / 'sam3_video'
         except ValueError as error:

@@ -12,7 +12,7 @@ from shared.python.runtime import ROOT, ensure_environment, save_json
 from tasks.nuscenes_sam3.python.occ3d_grid import VLA_GRID_FRAME, add_grid_args, grid_config
 from tasks.nuscenes_sam3.python.occ3d_sam3_video import (
     add_tracking_args, run_video, tracking_classes, track_overlay,
-    selected_tracking_categories,
+    road_classes, selected_tracking_categories,
 )
 from tasks.nuscenes_sam3.python.occ3d_kinematics import tracking_profiles
 from tasks.nuscenes_sam3.python.occ3d_cross_camera import attach_video_tracks, merge_views, project_instances
@@ -181,7 +181,7 @@ def _detect_frame(scene, sample, points, detector, names, scratch):
     return report
 
 
-def _scene_records(scene, detector, names, lookup, sam3, directory, *, video_classes=None, profiles=None,
+def _scene_records(scene, detector, names, lookup, sam3, directory, *, video_classes=None, profiles=None, roads=None,
                    side_projection=False, min_depth=VLA_MIN_DEPTH, video_palette=None):
     import numpy as np
 
@@ -231,6 +231,9 @@ def _scene_records(scene, detector, names, lookup, sam3, directory, *, video_cla
             tracking['lidar_scans_scene'] = [
                 (part.stop, occ._apply(origins[part.start], sample.ego_to_scene))
                 for part in slices.values() if part.start < part.stop]
+        if roads:
+            tracking['road_views'] = project_instances(sample, points, slices, direct, sam3, roads,
+                                                       side_projection=side_projection, min_depth=min_depth)
         records.append({'token': token, 'timestamp_us': timestamp, 'sample': sample, 'xyz': xyz,
                         'ego_to_global': sample.ego_to_scene, 'scene_to_ego': np.linalg.inv(sample.ego_to_scene),
                         'surface_ids': [], **tracking})
@@ -320,7 +323,7 @@ def _vla_vote_observations(scene, records):
                for i, origin in enumerate(unique)]
 
 
-def _write_frame(dataset, scene, record, scene_cloud, templates, names, lookup, sam3, out, viewer, grid, args, voted=None, *, legacy_occupancy_vote=False):
+def _write_frame(dataset, scene, record, scene_cloud, templates, names, lookup, sam3, out, viewer, grid, args, voted=None, *, legacy_occupancy_vote=False, road_layer=None):
     import numpy as np
 
     from tasks.nuscenes_sam3.python import occ3d_generator as occ
@@ -355,6 +358,8 @@ def _write_frame(dataset, scene, record, scene_cloud, templates, names, lookup, 
     if args.refine:
         picture['before'] = occ._packed(visibility(*inputs, **options))
     source_fields = occ._source_preview(record, viewer, folder, names, lookup, picture)
+    if road_layer is not None:
+        source_fields.update(road_layer.write_frame(record, grid, labels, picture, folder))
     payload = folder / 'preview.js'
     index = len(viewer['frames'])
     payload.write_text(f'window.__occ3dFrame({index},' + json.dumps(picture, separators=(',', ':')) + ');\n', encoding='utf-8')
@@ -397,6 +402,9 @@ def _preview(args, dataset, selected, targets, classes, grid, work, out, detecto
                                  else occ.SCENE_FUSION_CURRENT_DYNAMIC)}
     names, lookup = occ._taxonomy({'classes': classes}, {})
     video_classes = tracking_classes(args.sam3_track_classes, names) if args.sam3_tracking else None
+    roads = road_classes(args.road_classes, names) if args.road_instances else {}
+    if roads:
+        manifest['options'].update(road_instances=True, road_classes=list(roads.values()))
     profiles = args.sam3_track_profiles if video_classes else None
     video_palette = None
     if video_classes:
@@ -409,14 +417,18 @@ def _preview(args, dataset, selected, targets, classes, grid, work, out, detecto
     for scene in selected:
         # Complete source scenes supply points for the joint vote and observations for tracking.
         began = perf_counter()
-        stage = 'bevfusion' if detector is not None else ('sam3_association' if video_classes else 'prepare_points')
+        stage = 'bevfusion' if detector is not None else ('sam3_association' if video_classes or roads else 'prepare_points')
         print(f'OCC3D_STAGE {stage} {len(scene.samples)} frames in {scene.name}', flush=True)
         records, tracks = _scene_records(scene, detector, names, lookup, work / 'sam3', scene_root / scene.name,
                                         video_classes=video_classes, profiles=profiles, side_projection=args.vla_side_projection,
-                                        min_depth=args.min_depth, video_palette=video_palette)
+                                        min_depth=args.min_depth, video_palette=video_palette, roads=roads)
         if modules['motion_smoothing']:
             from tasks.nuscenes_sam3.python.occ3d_motion import smooth_tracks
             smooth_tracks(records, tracks, profiles)
+        road_layer = None
+        if roads:
+            from tasks.nuscenes_sam3.python.occ3d_roads import RoadLayer
+            road_layer = RoadLayer(records, roads, lookup)
         read_and_tracking_seconds = perf_counter() - began
         output_records = [record for record in records if record['token'] in targets]
         for record in output_records:
@@ -447,7 +459,8 @@ def _preview(args, dataset, selected, targets, classes, grid, work, out, detecto
         for record in output_records:
             manifest['frames'].append(_write_frame(dataset, scene, record, scene_cloud, templates, names, lookup,
                                                    work / 'sam3', out, viewer, grid, args, voted=voted,
-                                                    legacy_occupancy_vote=modules['legacy_occupancy_vote']))
+                                                    legacy_occupancy_vote=modules['legacy_occupancy_vote'],
+                                                    road_layer=road_layer))
             print(f'OCC3D_FRAME {scene.name} {record["token"]}', flush=True)
         del records, output_records, scene_cloud, templates
     (out / 'index.html').write_text(render_viewer(viewer), encoding='utf-8')
@@ -508,9 +521,10 @@ def main(argv=None):
     selected = [scene for scene in scenes if occ._component(scene.name) in source_names]
     categories = semantic_schema.categories_from_txt(classes_file)
     names = semantic_schema.taxonomy_from_categories(categories)
-    if args.sam3_tracking and args.device != 'cuda':
+    if (args.sam3_tracking or args.road_instances) and args.device != 'cuda':
         parser.error('SAM 3 跨帧跟踪需要 CUDA')
     try:
+        roads = road_classes(args.road_classes, names) if args.road_instances else {}
         video_classes = tracking_classes(args.sam3_track_classes, names) if args.sam3_tracking else None
         if video_classes:
             args.sam3_track_profiles = tracking_profiles(video_classes, args.sam3_track_profiles)
@@ -523,11 +537,13 @@ def main(argv=None):
     frame_count = sum(len(scene.samples) for scene in selected)
     print(f'OCC3D_STAGE sam3 {frame_count} fusion frames, {len(targets)} output frames', flush=True)
     _run_sam3(args, selected, targets, categories, names, sam3)
-    if video_classes:
-        video_categories = selected_tracking_categories(categories, video_classes)
+    selected_classes = {**(video_classes or {}), **roads}
+    if selected_classes:
+        video_categories = selected_tracking_categories(categories, selected_classes)
         count = sum(len(c.prompts) for c in video_categories)
         print(f'OCC3D_STAGE sam3_tracking {frame_count} frames, {count} selected-class prompts', flush=True)
-        run_video(selected, video_classes, sam3, categories=video_categories)
+        run_video(selected, selected_classes, sam3, categories=video_categories,
+                  instance_only=selected_classes.keys() - (video_classes or {}).keys())
     _preview(args, dataset, selected, targets, classes, grid, work, occ._new_output(out), detector)
     print(f'OCC3D_DONE {out}', flush=True)
     return 0

@@ -239,8 +239,9 @@ function createOcc3DView(canvas, shape, lower, resolution, colors, motionLayer, 
     };
   }
 
-  function buildGeometry(volume, mask, showUnknown, enabledClasses, percent) {
+  function buildGeometry(volume, mask, showUnknown, enabledClasses, percent, roads) {
     function isEnabled(label, index) {
+      if (roads?.has(index)) return true;
       if (label === unknown) {
         const semantic = occ3dOccupiedSemantic(volume, index);
         return showUnknown && (semantic === null || enabledClasses.has(semantic));
@@ -252,7 +253,7 @@ function createOcc3DView(canvas, shape, lower, resolution, colors, motionLayer, 
     for (let i = 0; i < voxelCount; i++) {
       const label = occ3dVoxelClass(volume, i, mask);
       if (label === OCC3D_BLANK || label === free) continue;
-      const group = label === unknown ? 1 : 0;
+      const group = label === unknown && !roads?.has(i) ? 1 : 0;
       totals[group]++;
       if (isEnabled(label, i)) enabledTotals[group]++;
     }
@@ -275,13 +276,13 @@ function createOcc3DView(canvas, shape, lower, resolution, colors, motionLayer, 
     for (let i = 0; i < voxelCount; i++) {
       const label = occ3dVoxelClass(volume, i, mask);
       if (label === OCC3D_BLANK || label === free) continue;
-      const group = label === unknown ? 1 : 0;
+      const group = label === unknown && !roads?.has(i) ? 1 : 0;
       if (visited[group]++ !== next[group]) continue;
       sampled[group]++;
       next[group] = sampled[group] < counts[group] ? chooseOrdinal(group, sampled[group]) : -1;
       if (!isEnabled(label, i)) continue;
       const slot = written[group]++;
-      if (group === 0) cubes.write(slot, i, label);
+      if (group === 0) cubes.write(slot, i, label, 255, roads?.get(i)?.rgb);
       else {
         const semantic = occ3dOccupiedSemantic(volume, i);
         const color = semantic === null ? unknownFallbackColor : colors[semantic];
@@ -333,7 +334,7 @@ function createOcc3DView(canvas, shape, lower, resolution, colors, motionLayer, 
     draw();
   }
 
-  function update(volume, mask, showUnknown, enabledClasses, percent = 100) {
+  function update(volume, mask, showUnknown, enabledClasses, percent = 100, roads = null) {
     if (!volume || ![volume.semantics, volume.mask_lidar, volume.mask_camera]
       .every(field => field && field.length === voxelCount)) {
       selection = packed = null;
@@ -343,9 +344,9 @@ function createOcc3DView(canvas, shape, lower, resolution, colors, motionLayer, 
     const classKey = [...enabledClasses].join(',');
     if (!selection || selection.volume !== volume || selection.mask !== mask
         || selection.showUnknown !== showUnknown || selection.percent !== percent
-        || selection.classKey !== classKey) {
-      packed = buildGeometry(volume, mask, showUnknown, enabledClasses, percent);
-      selection = { volume, mask, showUnknown, classKey, percent };
+        || selection.classKey !== classKey || selection.roads !== roads) {
+      packed = buildGeometry(volume, mask, showUnknown, enabledClasses, percent, roads);
+      selection = { volume, mask, showUnknown, classKey, percent, roads };
       upload();
     }
     draw();

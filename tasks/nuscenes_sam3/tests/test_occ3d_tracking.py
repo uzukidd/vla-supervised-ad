@@ -208,6 +208,13 @@ class SamTrackingTests(unittest.TestCase):
                     self.assertGreaterEqual(len(views[0]['rows']), 12)
                     self.assertEqual(merge_views(views, xyz), [])
 
+            # Road-only prompts still produce instance masks, but may not overwrite object semantics.
+            track_camera(FakePredictor(), scene, cam.name, {1:'road', 3:'mysign'}, folder,
+                         categories=categories, instance_only={1})
+            for sample in samples:
+                self.assertTrue((video_semantics(folder, sample, cam) == 3).all())
+                self.assertEqual(len(list(instances(folder, sample, cam, {1:'road'}))), 1)
+
     def test_fused_camera_pixel_labels_are_used_before_multiview_voting(self):
         from tasks.nuscenes_sam3.python.occ3d_cross_camera import project_instances
         from tasks.nuscenes_sam3.python.occ3d_sam3_video import load_fused_mask

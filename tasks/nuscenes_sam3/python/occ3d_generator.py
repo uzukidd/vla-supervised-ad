@@ -167,7 +167,7 @@ def _labels_for_box(labels, box, names, lookup):
 
 
 def _load_frame(directory, row, dataset, scene, scene_to_global, names, lookup, plane_ids, filterer, tracker, index,
-                *, video_sample=None, video_classes=None, video_dir=None, video_palette=None, source_root=None):
+                *, video_sample=None, video_classes=None, video_dir=None, video_palette=None, source_root=None, road_classes=None):
     token = _component(row['sample_token'])
     sample = dataset.tables['sample'][token]
     if dataset.tables['scene'][sample['scene_token']]['name'] != scene:
@@ -226,6 +226,10 @@ def _load_frame(directory, row, dataset, scene, scene_to_global, names, lookup, 
     if video_classes:
         attach_video_tracks(tracked, observations, groups, video_classes, video_dir, video_sample, keep=keep)
         tracked.update(video_sample=video_sample, video_dir=video_dir, video_palette=video_palette, lidar_keep=keep)
+    if road_classes:
+        from tasks.nuscenes_sam3.python.occ3d_cross_camera import project_instances
+        tracked['road_views'] = project_instances(video_sample, ego_xyz[keep], None, direct, video_dir, road_classes,
+                                                  side_projection=False, min_depth=1.)
     return {'token': token, 'timestamp_us': int(scan['timestamp']), 'sample': sample,
             'lidar_to_ego': lidar_to_ego, 'ego_to_global': ego_to_global,
             'scene_to_ego': np.linalg.inv(ego_to_scene), 'lidar': scan, 'ego': ego,
@@ -796,7 +800,7 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
             occupancy_vote=False, occupancy_vote_percent=MODULE_DEFAULTS['occupancy_vote_percent'],
             disable_bevfusion=False, motion_smoothing=False, dynamic_densification=MODULE_DEFAULTS['dynamic_densification'],
             legacy_occupancy_vote=False, video_classes=None, video_dir=None, video_categories=None,
-            sam3_track_profiles=None):
+            sam3_track_profiles=None, road_classes=None):
     """Fuse saved scene observations and optionally emit a subset of the keyframes."""
     from tasks.nuscenes_sam3.python.occ3d_voxels import visibility
 
@@ -853,30 +857,36 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
                 'label_type': 'pseudo_labels', 'scene_reports': {},
                 'scene_fusion': SCENE_FUSION if modules['dynamic_densification'] else SCENE_FUSION_CURRENT_DYNAMIC}
     video_samples = {}
-    if video_classes:
+    selected_classes = {**(video_classes or {}), **(road_classes or {})}
+    if selected_classes:
         from tasks.nuscenes_sam3.python.occ3d_sam3_video import NuVideoScene, run_video, selected_tracking_categories
         from tasks.nuscenes_sam3.python.occ3d_cross_camera import Sam3IdTracker
         from tasks.nuscenes_sam3.python.occ3d_kinematics import tracking_profiles
-        sam3_track_profiles = tracking_profiles(video_classes, sam3_track_profiles or {})
+        if video_classes:
+            sam3_track_profiles = tracking_profiles(video_classes, sam3_track_profiles or {})
 
         if not video_categories:
             raise ValueError('SAM 3 视频推理需要已选语义类别的提示词')
-        video_categories = selected_tracking_categories(video_categories, video_classes)
+        video_categories = selected_tracking_categories(video_categories, selected_classes)
         video_dir = Path(video_dir) if video_dir is not None else out / 'sam3_video'
         video_dir.mkdir(parents=True, exist_ok=False)
         video_scenes = []
         for _, saved in selected:
             names, _ = _taxonomy(saved, overrides)
-            if any(names.get(cid) != name for cid, name in video_classes.items()):
+            if any(names.get(cid) != name for cid, name in selected_classes.items()):
                 raise ValueError(f'SAM 3 tracking classes differ from saved labels for {saved["scene"]}')
             video_scene = NuVideoScene(dataset, saved)
             video_scenes.append(video_scene)
             video_samples.update((sample.token, sample) for sample in video_scene.samples)
-        manifest['options'].update(sam3_tracking=True, sam3_track_classes=list(video_classes.values()),
-                                   sam3_prompt_source='selected_semantic_categories', sam3_track_profiles=sam3_track_profiles)
+        if video_classes:
+            manifest['options'].update(sam3_tracking=True, sam3_track_classes=list(video_classes.values()),
+                                       sam3_prompt_source='selected_semantic_categories', sam3_track_profiles=sam3_track_profiles)
+        if road_classes:
+            manifest['options'].update(road_instances=True, road_classes=list(road_classes.values()))
         count = sum(len(c.prompts) for c in video_categories)
         print(f'OCC3D_STAGE sam3_tracking {len(video_samples)} frames, {count} selected-class prompts', flush=True)
-        run_video(video_scenes, video_classes, video_dir, categories=video_categories)
+        run_video(video_scenes, selected_classes, video_dir, categories=video_categories,
+                  instance_only=selected_classes.keys() - (video_classes or {}).keys())
     save_json(out / 'manifest.json', manifest)
     viewer = {'grid': grid, 'classes': list(CLASSES), 'colors': list(OCC3D_COLORS), 'frames': [], 'tracks_by_scene': {}}
     seen = set()
@@ -911,12 +921,16 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
         records = [_load_frame(directory, row, dataset, scene, scene_to_global, names, lookup, plane_ids, filterer,
                                tracker, index, video_sample=video_samples.get(row['sample_token']),
                                video_classes=video_classes, video_dir=video_dir, video_palette=video_palette,
-                               source_root=source_root)
+                               source_root=source_root, road_classes=road_classes)
                    for index, row in enumerate(rows)]
         tracks = tracker.tracks() if tracker is not None else []
         if motion_smoothing:
             from tasks.nuscenes_sam3.python.occ3d_motion import smooth_tracks
             smooth_tracks(records, tracks, sam3_track_profiles)
+        roads = None
+        if road_classes:
+            from tasks.nuscenes_sam3.python.occ3d_roads import RoadLayer
+            roads = RoadLayer(records, road_classes, lookup)
         load_seconds = perf_counter() - begin
         output_records = records if output_tokens is None else [
             record for record in records if record['token'] in output_tokens
@@ -979,6 +993,8 @@ def preview(input_dir, output_dir, dataset_dir, version='v1.0-mini', scenes=None
                 picture['before'] = _packed(visibility(*options, occlusion=occlusion,
                                                        include_occupied_mask=True, exclude_ego_roof=True, **vote_options))
             source_fields = _source_preview(record, viewer, frame_folder, names, lookup, picture)
+            if roads is not None:
+                source_fields.update(roads.write_frame(record, grid, labels, picture, frame_folder))
             payload = frame_folder / 'preview.js'
             index = len(viewer['frames'])
             payload.write_text(f'window.__occ3dFrame({index},' + json.dumps(picture, separators=(',', ':')) + ');\n', encoding='utf-8')
@@ -1106,6 +1122,13 @@ def export(input_dir, output_dir):
             if _digest(native_target) != frame['sam3_sha256']:
                 raise ValueError(f'SAM 3 point semantics changed for {token}')
             lidar_metadata['sam3_semantics'] = native_target.relative_to(out).as_posix()
+        if 'road_instances' in frame:
+            road_path = _contained(source, frame['road_instances'])
+            road_target = target.with_name('road_instances.npz')
+            shutil.copyfile(road_path, road_target)
+            if _digest(road_target) != frame['road_sha256']:
+                raise ValueError(f'Road instances changed for {token}')
+            lidar_metadata.update(road_instances=road_target.relative_to(out).as_posix(), roads=frame['roads'])
         scene_info = scenes.setdefault(scene, {})
         previous = next(reversed(scene_info), '')
         scene_info[token] = {'timestamp': str(frame['timestamp_us']), 'camera_sensor': camera_sensor,

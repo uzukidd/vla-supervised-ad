@@ -19,7 +19,7 @@ from tasks.nuscenes_sam3.python.occ3d_grid import LOWER, MAX_AXIS, MAX_VOXELS, R
 from tasks.nuscenes_sam3.python.occ3d_modules import MODULE_DEFAULTS, VLA_MIN_DEPTH, module_config, validate_min_depth
 from tasks.nuscenes_sam3.python.occ3d_package import EXPORT_FORMATS
 from tasks.nuscenes_sam3.python.occ3d_kinematics import TRACK_DEFAULTS, tracking_profiles
-from tasks.nuscenes_sam3.python.occ3d_sam3_video import DEFAULT_TRACK_CLASSES, tracking_classes
+from tasks.nuscenes_sam3.python.occ3d_sam3_video import DEFAULT_TRACK_CLASSES, road_classes, tracking_classes
 from tasks.nuscenes_sam3.python.occ3d_vla_data import scene_index, scenes_for as vla_scenes
 
 
@@ -97,6 +97,7 @@ class Occ3DGenerator(Generator):
         self.bootstrap['occ3d_defaults'] = {**PROCESSING_DEFAULTS, **MODULE_DEFAULTS}
         self.bootstrap['defaults'] = {**BOX_DEFAULTS, **PROCESSING_DEFAULTS, **MODULE_DEFAULTS, 'device': 'cuda',
                                       'samples': 0, 'start_index': 0, 'vla_side_projection': False,
+                                      'road_instances': False, 'road_classes': 'driveable_surface',
                                       'sam3_tracking': False, 'sam3_track_classes': DEFAULT_TRACK_CLASSES,
                                       'min_depth': VLA_MIN_DEPTH}
 
@@ -189,10 +190,17 @@ class Occ3DGenerator(Generator):
             raise ValueError('SAM 3 跟踪必须为布尔值')
         if modules['motion_smoothing'] and modules['disable_bevfusion'] and not track:
             raise ValueError('KF/EKF + RTS 需要开启 BEVFusion 或 SAM 3 跟踪')
-        if track:
+        roads = raw.get('road_instances', False)
+        if type(roads) is not bool:
+            raise ValueError('道路表面实例必须为布尔值')
+        if track or roads:
             if config['device'] != 'cuda':
                 raise ValueError('SAM 3 跨帧跟踪需要 CUDA 设备')
             names = {i: row['name'] for i, row in enumerate(config['classes'], 1)}
+        if roads:
+            selected = road_classes(raw.get('road_classes', 'driveable_surface'), names)
+            modules.update(road_instances=True, road_classes=','.join(selected.values()))
+        if track:
             video_classes = tracking_classes(raw.get('sam3_track_classes', DEFAULT_TRACK_CLASSES), names)
             modules.update(sam3_tracking=True, sam3_track_classes=','.join(video_classes.values()))
             modules['sam3_track_profiles'] = tracking_profiles(video_classes, raw.get('sam3_track_profiles', {}))
